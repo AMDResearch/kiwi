@@ -3,6 +3,7 @@
 
 #include <kiwi/queue/detail/host_memory.hpp>
 #include <kiwi/queue/error.hpp>
+#include <kiwi/queue/wavefront.hip.hpp>
 
 #include <hip/hip_runtime.h>
 #include <hsa/hsa.h>
@@ -142,6 +143,12 @@ hsa_amd_memory_pool_t extended_scope_pool(hsa_agent_t gpu) {
 }
 
 } // namespace
+
+unsigned int device_poll_alloc_flags() {
+    // On GFX11, a running wave can keep polling a cached copy of a CPU-written
+    // VRAM flag. An uncached mapping makes each poll observe the device memory.
+    return wavefront_size() == 32 ? hipDeviceMallocUncached : hipDeviceMallocFinegrained;
+}
 
 void* host_malloc_uc(std::size_t size) {
     ensure_hsa_runtime();

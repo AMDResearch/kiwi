@@ -74,9 +74,9 @@ public:
      * All copies share the device-memory producer index, so handles need no
      * write-back between launches. `consumer_index_cached` is a copy's
      * credit cache; any earlier published value is a safe lower bound.
-     * Device operations are wavefront-collective: all 64 lanes call them,
-     * with identical arguments except push_lane_masked()'s per-lane
-     * arguments.
+     * Device operations are wavefront-collective: all native lanes call them,
+     * with uniform arguments except the words of push_lanes() and the
+     * per-lane arguments of push_lane_masked().
      */
     struct DeviceHandle : detail::PushApi<DeviceHandle> {
         detail::global_ptr<detail::Chunk> chunks;          ///< ring, extended-scope host memory
@@ -85,18 +85,11 @@ public:
         uint64_t consumer_index_cached;                    ///< credit cache (register)
         uint32_t log2_capacity;                            ///< log2(capacity in lines)
 
-        /**
-         * @brief Push one message whose payload word i is lane i's `word`
-         *
-         * Same contract as the SPSC push_lanes(), except that a full ring
-         * makes the push wait for the consumer: it always returns true.
-         */
-        __device__ bool push_lanes(uint64_t word, uint32_t bytes, uint32_t metadata) {
-            detail::assert_full_wave();
-            bytes = __builtin_amdgcn_readfirstlane(bytes);
-            if (bytes > kMaxMessageBytes) {
-                __builtin_trap();
-            }
+    private:
+        friend struct detail::PushApi<DeviceHandle>;
+
+        __device__ bool push_collective(uint64_t first, uint64_t second, uint32_t bytes,
+                                        uint32_t metadata) {
             const uint64_t lines = message_lines(bytes);
             const uint64_t cap = uint64_t{1} << log2_capacity;
             if (lines > cap) {
@@ -120,15 +113,16 @@ public:
                 }
                 consumer_index_cached = detail::broadcast_lane0(fresh);
             }
-            detail::write_message(chunks, log2_capacity, base, word, bytes, metadata, lines);
+            detail::write_message(chunks, log2_capacity, base, first, second, bytes, metadata, lines);
             return true;
         }
 
+    public:
         /**
          * @brief Every active lane pushes its own `message`
          *
          * The SPSC push_lane_masked() contract: wavefront-collective (all
-         * 64 lanes, converged; debug builds trap otherwise), lanes with
+         * native lanes, converged; debug builds trap otherwise), lanes with
          * `active` false push nothing and their other arguments' values are
          * ignored (`message` must still be a valid, readable reference),
          * `bytes` > sizeof(T) traps, a call whose active lanes need more

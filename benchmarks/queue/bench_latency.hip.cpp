@@ -38,7 +38,7 @@ struct ExperimentParams {
     bool mpsc = false;
     int message_bytes = 56;
     queue_bench::Push push = queue_bench::Push::Collective;
-    int lanes = 64;
+    int lanes = 0;  // use the full native wave by default
     bool latency_stats = false;
     bool verbose = false;
 };
@@ -159,7 +159,7 @@ void benchmark_ping_pong_latency(const ExperimentParams& params) {
     KIWI_HIP_CHECK(hipStreamCreate(&stream));
 
     auto start = std::chrono::high_resolution_clock::now();
-    kernel<<<1, 64, 0, stream>>>(
+    kernel<<<1, wavefront_size(), 0, stream>>>(
         queue->device_handle(), params.lanes, ack_flag, measured, d_latencies, 0,
         params.latency_stats
     );
@@ -231,12 +231,12 @@ int main(int argc, char** argv) {
     app.add_option("--push", params.push, "collective, lane-masked or mixed")
         ->transform(CLI::CheckedTransformer(queue_bench::push_names()));
     app.add_option("--lanes", params.lanes, "Active lanes per lane-masked push call")
-        ->default_val(64)->check(CLI::Range(1, 64));
+        ->default_str("native wave size")->check(CLI::PositiveNumber);
     app.add_flag("-s,--stats", params.latency_stats, "Detailed latency percentiles");
     app.add_flag("-v,--verbose", params.verbose, "Verbose output");
 
     CLI11_PARSE(app, argc, argv);
-    if (!queue_bench::lane_masked_call_fits(params.push, params.lanes, params.message_bytes,
+    if (!queue_bench::configure_push(params.push, params.lanes, params.message_bytes,
                                             params.queue_capacity)) {
         return 1;
     }

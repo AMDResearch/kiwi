@@ -40,7 +40,7 @@ struct ExperimentParams {
     bool mpsc = false;
     int message_bytes = 56;
     Push push = Push::Collective;
-    int lanes = 64;
+    int lanes = 0;  // use the full native wave by default
     bool verbose = false;
 
     int get_warmup(int steps) const {
@@ -193,7 +193,7 @@ void benchmark_push_overhead(const ExperimentParams& params) {
 
     hipStream_t stream;
     KIWI_HIP_CHECK(hipStreamCreate(&stream));
-    timed_push_kernel<typename QueueType::DeviceHandle, P, Bytes><<<1, 64, 0, stream>>>(
+    timed_push_kernel<typename QueueType::DeviceHandle, P, Bytes><<<1, wavefront_size(), 0, stream>>>(
         queue->device_handle(), steps, params.lanes, d_push_times, d_first_times, warmup_steps);
 
     uint32_t expected = 0;
@@ -271,7 +271,7 @@ void benchmark_push_no_backpressure(const ExperimentParams& params) {
     KIWI_HIP_CHECK(hipMemset(d_push_times, 0, measured_steps * sizeof(uint64_t)));
     KIWI_HIP_CHECK(hipMalloc(&d_first_times, measured_steps * sizeof(uint64_t)));
 
-    timed_push_kernel<typename QueueType::DeviceHandle, P, Bytes><<<1, 64>>>(
+    timed_push_kernel<typename QueueType::DeviceHandle, P, Bytes><<<1, wavefront_size()>>>(
         queue->device_handle(), num_steps, params.lanes, d_push_times, d_first_times, warmup_steps);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
@@ -308,7 +308,7 @@ void benchmark_inter_arrival(const ExperimentParams& params) {
 
     auto queue = std::make_unique<QueueType>(params.queue_capacity);
 
-    simple_push_kernel<typename QueueType::DeviceHandle, P, Bytes><<<1, 64>>>(
+    simple_push_kernel<typename QueueType::DeviceHandle, P, Bytes><<<1, wavefront_size()>>>(
         queue->device_handle(), steps, params.lanes, nullptr);
 
     std::vector<std::chrono::high_resolution_clock::time_point> pop_times;
@@ -372,11 +372,11 @@ int main(int argc, char** argv) {
     app.add_option("--push", params.push, "collective, lane-masked or mixed")
         ->transform(CLI::CheckedTransformer(queue_bench::push_names()));
     app.add_option("--lanes", params.lanes, "Active lanes per lane-masked push call")
-        ->default_val(64)->check(CLI::Range(1, 64));
+        ->default_str("native wave size")->check(CLI::PositiveNumber);
     app.add_flag("-v,--verbose", params.verbose, "Verbose output");
 
     CLI11_PARSE(app, argc, argv);
-    if (!queue_bench::lane_masked_call_fits(params.push, params.lanes, params.message_bytes,
+    if (!queue_bench::configure_push(params.push, params.lanes, params.message_bytes,
                                             params.queue_capacity)) {
         return 1;
     }

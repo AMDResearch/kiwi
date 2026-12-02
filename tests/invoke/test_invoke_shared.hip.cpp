@@ -62,7 +62,7 @@ static void run_shared_invoke_case() {
         in.b[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
     }
 
-    shared_invoke_kernel<N><<<1, 64>>>(ctx.device_context(), cb, in);
+    shared_invoke_kernel<N><<<1, kiwi::queue::wavefront_size()>>>(ctx.device_context(), cb, in);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     size_t executed = ctx.progress(0);

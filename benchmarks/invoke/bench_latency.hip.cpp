@@ -203,7 +203,7 @@ void benchmark_ping_pong_latency(const ExperimentParams& params) {
         };
         uint8_t warmup_cb = warmup_ctx.register_callback<PayloadT>(warmup_func);
 
-        ping_pong_latency_handle_kernel<PayloadT><<<1, 64, 0, stream>>>(
+        ping_pong_latency_handle_kernel<PayloadT><<<1, kiwi::queue::wavefront_size(), 0, stream>>>(
             warmup_ctx.device_context(), warmup_cb, warmup_ack, warmup, d_latencies, warmup, false
         );
         for (int i = 0; i < warmup; ++i) {
@@ -215,7 +215,7 @@ void benchmark_ping_pong_latency(const ExperimentParams& params) {
 
     // Measured kernel — fresh queue state
     auto start = std::chrono::high_resolution_clock::now();
-    ping_pong_latency_handle_kernel<PayloadT><<<1, 64, 0, stream>>>(
+    ping_pong_latency_handle_kernel<PayloadT><<<1, kiwi::queue::wavefront_size(), 0, stream>>>(
         ctx.device_context(), ping_cb, ack_flag, measured, d_latencies, 0,
         params.latency_stats
     );

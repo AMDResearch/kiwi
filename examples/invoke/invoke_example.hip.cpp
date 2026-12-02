@@ -14,7 +14,7 @@
 using DeviceContext = kiwi::invoke::DeviceContext<>;
 
 // GPU kernel demonstrating multi-endpoint callback usage
-// Full wavefront (64 threads) cooperate on each wave-level invoke
+// All lanes of the wavefront cooperate on each wave-level invoke
 __global__ void sensor_monitoring_kernel(
     DeviceContext* ctx,
     uint8_t signal_cb,
@@ -109,7 +109,7 @@ int main() {
 
     // Launch GPU kernel — DeviceContext already has handle array
     std::cout << "Launching GPU kernel..." << std::endl;
-    sensor_monitoring_kernel<<<1, 64>>>(
+    sensor_monitoring_kernel<<<1, kiwi::queue::wavefront_size()>>>(
         ctx.device_context(),
         signal_cb,
         sensor_cb,

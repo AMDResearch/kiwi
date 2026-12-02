@@ -36,7 +36,7 @@ struct ExperimentParams {
 
 // Ping-pong kernel: GPU pops one message then writes ack.
 // CPU measures the round-trip time (push + wait-for-ack).
-// Launch with <<<1, 64>>>.
+// Launch one full wavefront.
 __global__ void mpmc_h2d_ping_pong_kernel(
     MPMCH2DQueue::DeviceHandle queue,
     volatile uint64_t* ack_flag,
@@ -112,7 +112,7 @@ void benchmark_ping_pong_latency(const ExperimentParams& params) {
         KIWI_HIP_CHECK(hipHostMalloc((void**)&warmup_ack, sizeof(uint64_t), hipHostMallocCoherent));
         *warmup_ack = 0;
 
-        mpmc_h2d_ping_pong_kernel<<<1, 64, 0, stream>>>(
+        mpmc_h2d_ping_pong_kernel<<<1, wavefront_size(), 0, stream>>>(
             warmup_queue->device_handle(), warmup_ack, warmup
         );
         uint8_t buf[56] = {};
@@ -127,7 +127,7 @@ void benchmark_ping_pong_latency(const ExperimentParams& params) {
     }
 
     // Measured phase — CPU times each push+wait_for_ack round-trip
-    mpmc_h2d_ping_pong_kernel<<<1, 64, 0, stream>>>(
+    mpmc_h2d_ping_pong_kernel<<<1, wavefront_size(), 0, stream>>>(
         queue->device_handle(), ack_flag, measured
     );
 

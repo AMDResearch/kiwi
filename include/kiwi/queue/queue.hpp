@@ -18,7 +18,7 @@
  *   (push_reg, push_shared, push_global, push_lanes, and push_lane_masked,
  *   where each active lane pushes its own message)
  * - Host-to-device: 64-byte wave-slots (56-byte payload in lanes 0-6)
- * - Full-wavefront (64 threads) cooperative device-side operations
+ * - Native full-wavefront cooperative device-side operations
  * - Lap epochs instead of clearing; cached producer/consumer progress to
  *   reduce PCIe traffic
  *
@@ -36,7 +36,7 @@
  * }
  *
  * // Launch kernel
- * producer<<<1, 64>>>(queue->device_handle());
+ * producer<<<1, kiwi::queue::wavefront_size()>>>(queue->device_handle());
  *
  * // Pop on CPU (buffer of at least the largest message)
  * uint32_t value;
@@ -55,6 +55,7 @@
 
 // Core headers
 #include "error.hpp"
+#include "wavefront.hip.hpp"
 #include "slot.hip.hpp"
 #include "queue.hip.hpp"
 #include "device_to_host_queue.hip.hpp"

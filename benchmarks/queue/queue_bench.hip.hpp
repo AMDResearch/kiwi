@@ -82,10 +82,14 @@ inline const char* push_name(Push p) {
     return "?";
 }
 
-/// True if one lane-masked call of pattern `p` (`lanes` messages of `bytes`
-/// bytes) fits a `capacity`-line ring; otherwise prints why: the call needs
-/// more lines than the ring holds, and push_lane_masked() would trap.
-inline bool lane_masked_call_fits(Push p, int lanes, size_t bytes, size_t capacity) {
+/// Resolve the default lane count and check that one push fits the wave and ring.
+inline bool configure_push(Push p, int& lanes, size_t bytes, size_t capacity) {
+    const int width = kiwi::queue::wavefront_size();
+    if (lanes == 0) lanes = width;
+    if (lanes > width) {
+        std::cerr << "ERROR: --lanes exceeds the native wave size of " << width << "\n";
+        return false;
+    }
     if (p == Push::Collective) return true;
     const uint64_t lines = static_cast<uint64_t>(lanes) * kiwi::queue::message_lines(bytes);
     if (lines <= capacity) return true;

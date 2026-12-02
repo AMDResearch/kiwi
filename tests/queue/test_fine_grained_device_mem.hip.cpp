@@ -12,6 +12,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <kiwi/queue/detail/host_memory.hpp>
 #include <hip/hip_runtime.h>
 #include <atomic>
 #include <thread>
@@ -145,21 +146,22 @@ __global__ void poll_for_flag_kernel(volatile uint64_t* flag,
     *success = 1;
 }
 
-TEST(FineGrainedDeviceMem, ConcurrentCPUWriteGPUPoll) {
-    // Allocate two fine-grained device memory locations: flag and payload
+TEST(DevicePollingMemory, ConcurrentCPUWriteGPUPoll) {
+    // Both the flag and payload use the allocation polled by the H2D queue.
+    const auto flags = kiwi::queue::detail::device_poll_alloc_flags();
     uint64_t* fg_flag = nullptr;
     uint64_t* fg_payload = nullptr;
     hipError_t err;
 
-    err = hipExtMallocWithFlags((void**)&fg_flag, sizeof(uint64_t), hipDeviceMallocFinegrained);
+    err = hipExtMallocWithFlags((void**)&fg_flag, sizeof(uint64_t), flags);
     if (err != hipSuccess) {
-        GTEST_SKIP() << "hipExtMallocWithFlags(hipDeviceMallocFinegrained) not supported: "
+        GTEST_SKIP() << "VRAM polling allocation unavailable: "
                      << hipGetErrorString(err);
     }
-    err = hipExtMallocWithFlags((void**)&fg_payload, sizeof(uint64_t), hipDeviceMallocFinegrained);
+    err = hipExtMallocWithFlags((void**)&fg_payload, sizeof(uint64_t), flags);
     if (err != hipSuccess) {
         HIP_CHECK(hipFree(fg_flag));
-        GTEST_SKIP() << "hipExtMallocWithFlags(hipDeviceMallocFinegrained) not supported";
+        GTEST_SKIP() << "VRAM polling allocation unavailable: " << hipGetErrorString(err);
     }
 
     // Result storage on device

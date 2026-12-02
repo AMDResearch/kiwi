@@ -27,7 +27,7 @@ __global__ void throughput_invoke_kernel(
     int num_endpoints,
     int waves_per_block
 ) {
-    int wave_in_block = threadIdx.x / 64;
+    int wave_in_block = threadIdx.x / warpSize;
     int endpoint = blockIdx.x * waves_per_block + wave_in_block;
     if (endpoint >= num_endpoints) return;
 
@@ -49,7 +49,7 @@ struct HipThroughputLauncher {
     }
 
     void launch(const kiwi_bench::ThroughputLaunch& l) {
-        throughput_invoke_kernel<<<l.launch_blocks, 64 * l.waves_per_block>>>(
+        throughput_invoke_kernel<<<l.launch_blocks, kiwi::queue::wavefront_size() * l.waves_per_block>>>(
             l.ctx, l.callback_id, l.num_msgs_per_endpoint,
             l.num_endpoints, l.waves_per_block);
     }

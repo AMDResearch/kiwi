@@ -5,7 +5,7 @@ The public namespaces are `kiwi::queue` and `kiwi::invoke`.
 
 The KIWI queue layer provides low-latency control-message transport between AMD GPUs and the host CPU. It provides SPSC queues for both directions (`GPU -> CPU` and `CPU -> GPU`), an MPSC `GPU -> CPU` queue, and an MPMC `CPU -> GPU` queue. The invocation layer provides callback dispatch on top of those queues.
 
-Device-to-host queues carry messages of up to **512 bytes** in **16-byte chunks**, each two 8-byte halves of 4 B payload + 4 B signal (LL8). Host-to-device queues use **64-byte wave-slots** with 56 bytes of payload. Device-side queue operations are intended to be called by a full 64-lane wavefront.
+Device-to-host queues carry messages of up to **512 bytes** in **16-byte chunks**, each two 8-byte halves of 4 B payload + 4 B signal (LL8). Host-to-device queues use **64-byte wave-slots** with 56 bytes of payload. Device-side queue operations use one full native wavefront, 32 lanes on GFX11 and 64 lanes on GFX9.
 
 ## Features
 
@@ -24,11 +24,11 @@ Device-to-host queues carry messages of up to **512 bytes** in **16-byte chunks*
   sequence numbers.
 - Epoch-based readiness, so slots and lines do not need separate clearing.
 - Cached producer/consumer progress to reduce PCIe traffic on hot paths.
-- Benchmark and hardware-assumption test suites for AMD Instinct/ROCm systems.
+- Benchmark and hardware-assumption test suites for AMD GPUs with ROCm.
 
 ## Requirements
 
-- AMD Instinct GPU with ROCm/HIP support; tested on MI250X (`gfx90a`), MI300X and MI308X (`gfx942`), and MI355X (`gfx950`). CMake detects the architecture with `rocminfo` and falls back to `gfx942` when no GPU is visible.
+- The C++ core supports native wave64 on Instinct MI250X (`gfx90a`), MI300X and MI308X (`gfx942`), and MI355X (`gfx950`), and native wave32 on Radeon PRO W7900 (`gfx1100`). CMake detects the architecture with `rocminfo` and falls back to `gfx942` when no GPU is visible.
 - ROCm/HIP installation, usually under `/opt/rocm` or pointed to by `ROCM_PATH`/`HIP_PATH`.
 - ROCr with an allocatable extended-scope fine-grained host memory pool.
 - CMake 3.21 or newer.
@@ -82,7 +82,7 @@ __global__ void producer(kiwi::queue::SPSCD2HQueue::DeviceHandle q, int num_msgs
 int main() {
     auto queue = std::make_unique<kiwi::queue::SPSCD2HQueue>(1024);
 
-    producer<<<1, 64>>>(queue->device_handle(), 1000);
+    producer<<<1, kiwi::queue::wavefront_size()>>>(queue->device_handle(), 1000);
 
     uint8_t buf[kiwi::queue::kMaxMessageBytes];
     int received = 0;
@@ -111,15 +111,23 @@ Important notes:
   a 512-byte message 16). The ring must hold the largest message: a longer
   push traps, and `invoke::Context::register_callback()` throws
   `std::invalid_argument` for arguments the rings cannot hold.
-- Device-side operations need a full 64-lane wavefront (wave64 GFX9 target)
-  with every lane passing the same arguments, except the per-lane arguments
-  of `push_lane_masked` and `invoke_lane_masked`.
+- Device-side operations require a full native wavefront. For one producer
+  or consumer wave, launch `kiwi::queue::wavefront_size()` threads on the
+  current HIP device. For multiple waves in a block use `threadIdx.x / warpSize`
+  to select the wave's handle. Each SPSC device-to-host endpoint has one producer wave.
+  All lanes pass the same arguments except the payload words of `push_lanes`
+  and the per-lane arguments of the masked APIs.
 - `pop(buf, &metadata, &bytes)` returns one whole message, or `false` without
   consuming anything if any part of it is not visible yet.
 
+With `SPSCH2DQueue(capacity, notify_interval, /*device_slots=*/true)`,
+the CPU writes slots in VRAM while a running wave polls them. The C++ core
+requests uncached VRAM on GFX11 and fine-grained VRAM on GFX9 for these slots.
+The default H2D ring uses extended-scope host memory.
+
 ### Device-to-host push API
 
-`SPSCD2HQueue::DeviceHandle` and `MPSCD2HQueue::DeviceHandle` provide four pushes of one message of up to
+`SPSCD2HQueue::DeviceHandle` and `MPSCD2HQueue::DeviceHandle` provide collective pushes of one message of up to
 `kMaxMessageBytes` (512) bytes with 32-bit metadata:
 
 | Push | Payload source |
@@ -127,7 +135,13 @@ Important notes:
 | `push_reg(const T& msg, uint32_t metadata = 0)` | registers; `sizeof(T)` bytes |
 | `push_shared(const void* lds, size_t bytes, uint32_t metadata = 0)` | 8-byte aligned shared memory |
 | `push_global(const void* ptr, size_t bytes, uint32_t metadata = 0)` | 8-byte aligned global memory |
-| `push_lanes(uint64_t word, uint32_t bytes, uint32_t metadata)` | lane `i` passes payload word `i` |
+| `push_lanes(uint64_t word, uint32_t bytes, uint32_t metadata)` | lane `i` supplies word `i`, up to 256 B on wave32 or 512 B on wave64 |
+| `push_lanes(uint64_t first, uint64_t second, uint32_t bytes, uint32_t metadata)` | up to 512 B. On wave32, lane `i` supplies words `i` and `i + 32`. Wave64 uses only `first`. |
+
+The single-word overload traps before claiming the ring if the byte count
+exceeds its limit. For longer messages on wave32 the other collective pushes
+write a second group of chunks under the same reservation. The host checks
+both groups before delivering the message.
 
 `push_shared` and `push_global` read `round_up(bytes, 8)` bytes. On a full
 ring an SPSC push returns `false` without writing; callers loop on
@@ -150,7 +164,7 @@ Messages of one wavefront are popped in push order in both queues.
 
 ### Lane-masked pushes
 
-The pushes above send one message per call, one payload word per lane.
+The pushes above send one message per wave per call.
 `push_lane_masked` sends one message per active lane, each with its own
 payload, length and metadata:
 
@@ -159,7 +173,7 @@ template<typename T>
 bool push_lane_masked(const T& message, uint32_t bytes, uint32_t metadata, bool active);
 ```
 
-- It is wavefront-collective on both queues, like every push: all 64 lanes
+- It is wavefront-collective on both queues, like every push: all native lanes
   call it from converged code (debug builds trap otherwise). Each lane passes
   its own arguments; a lane with `active` false pushes nothing, and the
   values of its other arguments are ignored: its `message` contents, `bytes`
@@ -187,7 +201,7 @@ bool push_lane_masked(const T& message, uint32_t bytes, uint32_t metadata, bool 
   every pop, so once it has popped every earlier message, a waiting call has
   credit for up to `capacity` lines. A call whose active lanes need more
   lines than the ring holds traps in every build, like a message longer than
-  the ring. The largest call, 64 messages of 512 B, takes 1024 lines.
+  the ring. A full wave of 512 B messages takes 512 lines on wave32 and 1024 lines on wave64.
 - Each lane holds its whole message in registers and writes it in
   straight-line code, building each chunk just before its store: about
   `sizeof(T) / 4 + 18` VGPRs. With the default launch bounds (1024 threads,

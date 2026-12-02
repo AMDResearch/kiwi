@@ -8,7 +8,7 @@
  * Implements constructor, destructor, push(), and device_handle().
  *
  * Slot memory type is runtime-selectable via the device_slots constructor parameter:
- *   true:  Fine-grained device VRAM. GPU reads locally. CPU writes via
+ *   true:  CPU-writable device VRAM. GPU reads locally. CPU writes via
  *          WC mapping + seq_cst fence (mfence) to flush WC buffer.
  *   false (default): Extended-scope host memory. GPU reads over PCIe.
  *          CPU writes with release fence (compiler barrier on x86, TSO suffices).
@@ -50,12 +50,12 @@ Queue<Direction::HostToDevice, Concurrency::SPSC>::Queue(
     }
 
     if (device_slots_) {
-        // Fine-grained device VRAM: GPU reads locally (fast), CPU writes via PCIe/WC mapping.
+        // The GPU polls VRAM locally and the CPU writes through its PCIe WC mapping.
         // Requires seq_cst fence after writes to flush WC buffer (~1.6us visibility).
         KIWI_HIP_CHECK(hipExtMallocWithFlags(
             reinterpret_cast<void**>(&slots_),
             capacity_ * 8 * sizeof(uint64_t),
-            hipDeviceMallocFinegrained));
+            detail::device_poll_alloc_flags()));
     } else {
         // Extended-scope host memory: uncached GPU mapping with system scope.
         slots_ = detail::host_malloc_uc<uint64_t>(capacity_ * 8);

@@ -1,13 +1,13 @@
 # Copyright © Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 
-# Checks the gfx942 ISA of the push kernels in isa_push_paths.hip.cpp:
+# Checks the gfx942 or gfx1100 ISA of the push kernels in isa_push_paths.hip.cpp:
 #
-#   cmake -DASM=<isa_push_paths.s> -P check_push_isa.cmake
+#   cmake -DARCH=gfx1100 -DASM=<isa_push_paths_gfx1100.s> -P check_push_isa.cmake
 #
 # Every kernel must use no scratch (a payload in scratch makes each push wait
 # for the previous push's host write), store the ring with
-# global_store_dwordx4 and no flat/buffer/scratch accesses, and broadcast
+# one 128-bit global store per chunk and no flat/buffer/scratch accesses, and broadcast
 # wave-uniform values with v_readfirstlane_b32, not ds_bpermute (__shfl).
 # The invoke kernels may load their handle from DeviceContext with one
 # flat_load. No kernel may compare two 64-bit VGPR pairs (v_cmp_*_u64 with two
@@ -21,6 +21,13 @@
 # fetch-add and wait for credit with s_sleep. SPSC kernels use no atomics.
 
 file(READ "${ASM}" isa)
+if(ARCH STREQUAL "gfx1100")
+    set(chunk_store global_store_b128)
+    set(claim global_atomic_add_u64)
+else()
+    set(chunk_store global_store_dwordx4)
+    set(claim global_atomic_add_x2)
+endif()
 set(failures 0)
 foreach(kernel
         spsc_push_reg spsc_push_shared spsc_push_global spsc_push_lanes spsc_invoke_context
@@ -38,11 +45,13 @@ foreach(kernel
     string(SUBSTRING "${isa}" ${begin} -1 body)
     string(FIND "${body}" ".Lfunc_end" end)
     string(SUBSTRING "${body}" 0 ${end} body)
-    string(SUBSTRING "${isa}" ${desc} 4000 desc)
+    string(SUBSTRING "${isa}" ${desc} -1 desc)
+    string(FIND "${desc}" ".end_amdhsa_kernel" end_desc)
+    string(SUBSTRING "${desc}" 0 ${end_desc} desc)
 
-    set(want global_store_dwordx4 v_readfirstlane_b32)
+    set(want ${chunk_store} v_readfirstlane_b32)
     if(kernel MATCHES "^mpsc_")
-        list(APPEND want global_atomic_add_x2 s_sleep)
+        list(APPEND want ${claim} s_sleep)
     endif()
     set(avoid flat_store flat_atomic scratch_ buffer_store buffer_load ds_bpermute)
     if(kernel MATCHES "^spsc_")
@@ -52,6 +61,9 @@ foreach(kernel
         list(APPEND avoid flat_load)
     endif()
     set(bad "")
+    if(ARCH STREQUAL "gfx1100" AND NOT desc MATCHES "amdhsa_wavefront_size32 1\n")
+        list(APPEND bad "expected native wave32")
+    endif()
     string(REGEX MATCH "v_cmp_[a-z]+_u64[^\n]*v\\[[0-9]+:[0-9]+\\], v\\[[0-9]+:[0-9]+\\]"
            divergent_cmp "${body}")
     if(divergent_cmp)
