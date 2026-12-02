@@ -19,7 +19,7 @@
 using namespace kiwi::queue;
 
 // GPU producer kernel: full wavefront cooperative push
-// Launch with <<<1, 64>>> (full wavefront).
+// Launch one full wavefront.
 __global__ void producer_kernel(SPSCD2HQueue::DeviceHandle queue, int num_messages) {
     if (__lane_id() == 0) {
         printf("GPU: Starting to push %d messages...\n", num_messages);
@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
         std::cout << "Launching GPU producer kernel...\n";
         std::cout << "  Messages to send: " << num_messages << "\n\n";
 
-        producer_kernel<<<1, 64>>>(queue->device_handle(), num_messages);
+        producer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), num_messages);
 
         // 3. CPU consumer loop
         std::cout << "CPU: Starting consumer loop...\n";

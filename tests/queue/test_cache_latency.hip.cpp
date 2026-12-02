@@ -19,6 +19,7 @@
 
 #include <hip/hip_runtime.h>
 #include <kiwi/queue/error.hpp>
+#include <kiwi/queue/wavefront.hip.hpp>
 #include <iostream>
 #include <iomanip>
 #include <chrono>
@@ -85,6 +86,7 @@ __global__ void kernel_vector(
 using KernelFn = void(*)(const uint64_t*, int64_t, uint64_t*);
 
 static void run(const char* label, int chain_len, KernelFn kernel) {
+    const int lanes = kiwi::queue::wavefront_size();
     std::vector<uint64_t> h_chain(chain_len);
     build_random_cycle(h_chain.data(), chain_len);
 
@@ -99,12 +101,12 @@ static void run(const char* label, int chain_len, KernelFn kernel) {
     int64_t calibration_iters = 1000000;
 
     // Warmup run (also primes caches)
-    kernel<<<1, 64>>>(d_chain, calibration_iters, d_sink);
+    kernel<<<1, lanes>>>(d_chain, calibration_iters, d_sink);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     // Calibration run
     auto cal_start = Clock::now();
-    kernel<<<1, 64>>>(d_chain, calibration_iters, d_sink);
+    kernel<<<1, lanes>>>(d_chain, calibration_iters, d_sink);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
     auto cal_end = Clock::now();
 
@@ -114,7 +116,7 @@ static void run(const char* label, int chain_len, KernelFn kernel) {
 
     // Measured run
     auto t0 = Clock::now();
-    kernel<<<1, 64>>>(d_chain, target_iters, d_sink);
+    kernel<<<1, lanes>>>(d_chain, target_iters, d_sink);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
     auto t1 = Clock::now();
 

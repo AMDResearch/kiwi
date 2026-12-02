@@ -6,8 +6,8 @@
  * @brief Device-to-host wire format and device push API
  *
  * Ring layout. A device-to-host ring is `capacity` 64-byte lines of four
- * 16-byte chunks. Lane c of the pushing wavefront writes chunk c of a message
- * with one 16-byte store (global_store_dwordx4); in push_lane_masked() each
+ * 16-byte chunks. Lane c writes chunk c and, on wave32, chunk c + 32 for
+ * long messages. Each chunk uses one 16-byte store. In push_lane_masked() each
  * active lane stores every chunk of its own message instead.
  * A chunk is two 8-byte halves, each 4 B of data and a 4 B signal (the LL8
  * format):
@@ -33,7 +33,7 @@
  * chunk's two signals as one 64-bit signal pair, sig 0 | sig 1 << 32.
  *
  * A message of B bytes uses message_chunks(B) = max(1, ceil(B / 8)) chunks,
- * at most one per lane, so B <= kMaxMessageBytes = 512. It starts on a line
+ * at most 64 chunks, so B <= kMaxMessageBytes = 512. It starts on a line
  * and occupies message_lines(B) whole lines; a message that reaches the end
  * of the ring continues at line 0 of the next lap.
  *
@@ -58,15 +58,13 @@
 #include <cstdint>
 #include <type_traits>
 
-// Every device-to-host push is wavefront-collective over 64 lanes. GFX9 (CDNA:
-// gfx90a, gfx942, gfx950) runs only wave64.
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__GFX9__)
-#error "KIWI device-to-host queues require a wave64 GFX9 target"
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__GFX9__) && !defined(__GFX11__)
+#error "KIWI device-to-host queues require GFX9 or GFX11"
 #endif
 
 namespace kiwi::queue {
 
-/// Largest device-to-host message: one 8-byte payload word per lane.
+/// Largest device-to-host message: 64 eight-byte payload words.
 inline constexpr size_t kMaxMessageBytes = 512;
 
 /// Ring lines a kMaxMessageBytes message occupies. A ring must hold at least
@@ -175,46 +173,53 @@ __device__ __forceinline__ uint64_t load_published(global_ptr<const uint64_t> in
     return __hip_atomic_load(index, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-/// Payload word `__lane_id()` of `message`. Every word is read at a constant
+/// Payload word First + __lane_id() of `message`. Every word is read at a constant
 /// offset and picked with selects, so a message held in registers stays there
 /// (no dynamically indexed private array, no scratch).
-template<typename T>
+template<size_t First = 0, typename T>
 __device__ __forceinline__ uint64_t select_lane_word(const T& message) {
     constexpr size_t bytes = sizeof(T);
     const unsigned char* src = reinterpret_cast<const unsigned char*>(&message);
     const size_t lane = __lane_id();
     uint64_t selected = 0;
 #pragma unroll
-    for (size_t k = 0; k < message_chunks(bytes); ++k) {
+    for (size_t k = First; k < message_chunks(bytes) && k < First + warpSize; ++k) {
         uint64_t word = 0;
         if (k < bytes / kChunkPayloadBytes) {
             __builtin_memcpy(&word, src + k * kChunkPayloadBytes, kChunkPayloadBytes);
         } else {
             __builtin_memcpy(&word, src + k * kChunkPayloadBytes, bytes % kChunkPayloadBytes);
         }
-        selected = lane == k ? word : selected;
+        selected = lane == k - First ? word : selected;
     }
     return selected;
 }
 
-/// Lane c stores chunk c of a `bytes`-byte message of `lines` lines starting
-/// at absolute line `base`; lanes past the payload write zero data, lanes past
-/// the last line write nothing.
-__device__ __forceinline__ void write_message(global_ptr<Chunk> ring, uint32_t log2_capacity,
-                                              uint64_t base, uint64_t word, uint32_t bytes,
-                                              uint32_t metadata, uint64_t lines) {
-    const size_t lane = __lane_id();
-    if (lane < lines * kChunksPerLine) {
-        const uint64_t line = base + lane / kChunksPerLine;
+/// Store one chunk in the reserved lines, including the last line's padding.
+__device__ __forceinline__ void write_chunk(global_ptr<Chunk> ring, uint32_t log2_capacity,
+                                            uint64_t base, size_t chunk, uint64_t word,
+                                            uint32_t bytes, uint32_t metadata, uint64_t lines) {
+    if (chunk < lines * kChunksPerLine) {
+        const uint64_t line = base + chunk / kChunksPerLine;
         const uint8_t epoch = line_epoch(line, log2_capacity);
-        const uint64_t data = lane * kChunkPayloadBytes < bytes ? word : 0;
+        const uint64_t data = chunk * kChunkPayloadBytes < bytes ? word : 0;
         // Lane 0's header carries no epoch, so it is loop-invariant in a push
         // loop; every lane ORs in its line's epoch (the low byte of each
         // signal).
-        const uint64_t header = lane == 0 ? make_signal(0, bytes, metadata) : 0;
+        const uint64_t header = chunk == 0 ? make_signal(0, bytes, metadata) : 0;
         const uint64_t signal = header | make_signal(epoch, 0, 0);
         const uint64_t mask = (uint64_t{1} << log2_capacity) - 1;
-        ring[(line & mask) * kChunksPerLine + lane % kChunksPerLine] = make_chunk(data, signal);
+        ring[(line & mask) * kChunksPerLine + chunk % kChunksPerLine] = make_chunk(data, signal);
+    }
+}
+
+__device__ __forceinline__ void write_message(global_ptr<Chunk> ring, uint32_t log2_capacity,
+                                              uint64_t base, uint64_t first, uint64_t second,
+                                              uint32_t bytes, uint32_t metadata, uint64_t lines) {
+    const size_t lane = __lane_id();
+    write_chunk(ring, log2_capacity, base, lane, first, bytes, metadata, lines);
+    if (warpSize == 32 && bytes > 32 * kChunkPayloadBytes) {
+        write_chunk(ring, log2_capacity, base, lane + 32, second, bytes, metadata, lines);
     }
 }
 
@@ -280,7 +285,7 @@ __device__ __forceinline__ LaneClaim lane_masked_claim(uint32_t bytes, bool acti
     LaneClaim c{lines, 0, 0};
 #pragma unroll
     for (int b = 0; b < 5; ++b) {
-        const uint64_t set = __builtin_amdgcn_ballot_w64(((lines >> b) & 1) != 0);
+        const uint64_t set = __ballot(((lines >> b) & 1) != 0);
         c.prefix += static_cast<uint64_t>(__builtin_popcountll(set & lower)) << b;
         c.total += static_cast<uint64_t>(__builtin_popcountll(set)) << b;
     }
@@ -290,10 +295,9 @@ __device__ __forceinline__ LaneClaim lane_masked_claim(uint32_t bytes, bool acti
     return c;
 }
 
-/// Debug builds trap unless all 64 lanes call the push (the wavefront
-/// contract); release builds check nothing.
+/// Debug builds trap unless the whole native wave calls the push.
 __device__ __forceinline__ void assert_full_wave() {
-    KIWI_QUEUE_ASSERT(__builtin_amdgcn_read_exec() == ~uint64_t{0});
+    KIWI_QUEUE_ASSERT(__ballot(true) == (~uint64_t{0} >> (64 - warpSize)));
 }
 
 /// Wave-uniform message length; traps on a message that can never be framed.
@@ -307,31 +311,44 @@ __device__ __forceinline__ uint32_t checked_bytes(size_t bytes) {
 /**
  * @brief Payload-source front ends of a device-to-host queue handle
  *
- * `Handle` provides push_lanes(word, bytes, metadata), the core push. All
- * device operations are wavefront-collective: all 64 lanes call them with
- * identical arguments.
+ * The handle reserves the lines of one complete message in push_collective().
+ * Every lane of the native wave participates.
  */
 template<typename Handle>
 struct PushApi {
+    /// Lane i supplies word i. The length and metadata are wave-uniform.
+    /// A message larger than one word per lane traps before any lines are claimed.
+    __device__ bool push_lanes(uint64_t word, uint32_t bytes, uint32_t metadata) {
+        return push_checked(word, 0, bytes, metadata, warpSize * kChunkPayloadBytes);
+    }
+
+    /// Lane i supplies word i and word i + warpSize. Wave64 uses only first.
+    /// Both words belong to one message, with a single claim of up to 16 lines.
+    __device__ bool push_lanes(uint64_t first, uint64_t second, uint32_t bytes, uint32_t metadata) {
+        return push_checked(first, second, bytes, metadata, kMaxMessageBytes);
+    }
+
     /**
      * @brief Push `message` (sizeof(T) bytes) held in registers
      *
-     * Lane c selects payload word c with compile-time offsets, so the
-     * message is never placed in scratch. The whole message lives in every
-     * lane's registers; prefer push_shared() for large messages built in LDS.
+     * Each lane selects its words at compile-time offsets. Every lane holds
+     * the whole message in registers. Use push_shared() for messages built in LDS.
      */
     template<typename T>
     __device__ bool push_reg(const T& message, uint32_t metadata = 0) {
         static_assert(std::is_trivially_copyable_v<T>, "push_reg() copies the message bytes");
         static_assert(sizeof(T) <= kMaxMessageBytes, "message exceeds kMaxMessageBytes");
-        return handle().push_lanes(select_lane_word(message), sizeof(T), metadata);
+        const uint64_t first = select_lane_word(message);
+        const uint64_t second = warpSize == 32 && sizeof(T) > 32 * kChunkPayloadBytes
+                                    ? select_lane_word<32>(message) : 0;
+        return push_lanes(first, second, sizeof(T), metadata);
     }
 
     /**
      * @brief Push `bytes` bytes staged in shared memory
      *
-     * Lane c reads payload word c (one ds_read_b64). `lds` is 8-byte aligned
-     * shared memory readable for round_up(bytes, 8) bytes and published (LDS
+     * Each lane reads its words from 8-byte aligned shared memory.
+     * `lds` is readable for round_up(bytes, 8) bytes and published (LDS
      * barrier) before the call. Bytes of the last word past `bytes` are
      * written to the ring but never returned by pop().
      */
@@ -343,22 +360,29 @@ struct PushApi {
     /**
      * @brief Push `bytes` bytes from global memory
      *
-     * Same contract as push_shared() for an 8-byte aligned global pointer
-     * (one global_load_dwordx2 per lane).
+     * Same contract as push_shared() for an 8-byte aligned global pointer.
      */
     __device__ bool push_global(const void* ptr, size_t bytes, uint32_t metadata = 0) {
         return push_words((global_ptr<const uint64_t>)ptr, bytes, metadata);  // address-space cast
     }
 
 private:
-    __device__ Handle& handle() { return static_cast<Handle&>(*this); }
+    __device__ bool push_checked(uint64_t first, uint64_t second, uint32_t bytes,
+                                 uint32_t metadata, uint32_t limit) {
+        assert_full_wave();
+        bytes = __builtin_amdgcn_readfirstlane(bytes);
+        if (bytes > limit) __builtin_trap();
+        return static_cast<Handle&>(*this).push_collective(first, second, bytes, metadata);
+    }
 
     template<typename WordPtr>
     __device__ bool push_words(WordPtr words, size_t bytes, uint32_t metadata) {
         const uint32_t n = checked_bytes(bytes);
         const size_t lane = __lane_id();
-        const uint64_t word = lane * kChunkPayloadBytes < n ? words[lane] : 0;
-        return handle().push_lanes(word, n, metadata);
+        const uint64_t first = lane * kChunkPayloadBytes < n ? words[lane] : 0;
+        const uint64_t second = warpSize == 32 && (lane + 32) * kChunkPayloadBytes < n
+                                    ? words[lane + 32] : 0;
+        return push_lanes(first, second, n, metadata);
     }
 };
 

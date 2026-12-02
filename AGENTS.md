@@ -37,19 +37,20 @@ Use `#include <kiwi/queue/queue.hpp>` for the queue API. Canonical aliases are:
 Core invariants:
 
 - Capacity is a non-zero power of two.
-- Device queue operations are wavefront-cooperative and use a 64-thread
-  wavefront.
-- Both D2H queues use a 16-byte chunk wire format (LL8: per lane two halves
+- Device queue operations use a full native wavefront (GFX9 wave64 or GFX11
+  wave32). Launch one wave with `kiwi::queue::wavefront_size()` threads.
+- Both D2H queues use a 16-byte chunk wire format (LL8: per chunk two halves
   of 4 B payload + 4 B signal, messages up to 512 B, capacity in 64-byte
-  lines) and one push
-  API: `push_reg`, `push_shared`, `push_global`, `push_lanes`, and
+  lines). On wave32 a collective message over 256 B uses one reservation.
+  Lane i writes chunks i and i + 32 as needed. The push API is
+  `push_reg`, `push_shared`, `push_global`, `push_lanes`, and
   `push_lane_masked` (each active lane pushes its own message). invoke
   mirrors it: `invoke`, `invoke_shared`, `invoke_lane_masked`.
   No push path may use scratch (`test_queue_push_isa`), except that
-  `push_lane_masked` spills large per-lane messages: from 512 B, or from
-  192 B inside an SPSC retry loop, with the default launch bounds
+  `push_lane_masked` can spill large per-lane messages. On gfx942 this starts
+  at 512 B, or at 192 B inside an SPSC retry loop, with the default launch bounds
   (`docs/core.md`). SPSC pushes use no atomics.
-- `push_lane_masked` is wave-collective too: all 64 lanes call it from
+- `push_lane_masked` is wave-collective too: all native lanes call it from
   converged code with a per-lane `active` flag. A call is all-or-nothing
   like `push_lanes` (SPSC returns `false` when short; MPSC waits), and a
   call longer than the ring (`capacity` lines) traps. Lanes on the two

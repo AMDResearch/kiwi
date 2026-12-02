@@ -43,7 +43,7 @@ __global__ void throughput_invoke_kernel(
     int num_endpoints,
     int waves_per_block
 ) {
-    int wave_in_block = threadIdx.x / 64;
+    int wave_in_block = threadIdx.x / warpSize;
     int endpoint = blockIdx.x * waves_per_block + wave_in_block;
     if (endpoint >= num_endpoints) return;
 
@@ -196,7 +196,7 @@ void benchmark_throughput(const ExperimentParams& params) {
 
     // Launch GPU producer (async) — DeviceContext already has handle array
     std::thread producer([&]() {
-        throughput_invoke_kernel<<<launch_blocks, 64 * waves_per_block>>>(
+        throughput_invoke_kernel<<<launch_blocks, kiwi::queue::wavefront_size() * waves_per_block>>>(
             ctx.device_context(), callback_id, num_msgs_per_endpoint,
             params.num_endpoints, waves_per_block);
         KIWI_HIP_CHECK(hipDeviceSynchronize());

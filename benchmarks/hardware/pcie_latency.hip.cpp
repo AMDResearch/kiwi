@@ -55,6 +55,9 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipHostMalloc((void**)&g2c, sizeof(uint64_t), hipHostMallocCoherent));
     HIP_CHECK(hipHostMalloc((void**)&c2g, sizeof(uint64_t), hipHostMallocCoherent));
 
+    int device, lanes;
+    HIP_CHECK(hipGetDevice(&device));
+    HIP_CHECK(hipDeviceGetAttribute(&lanes, hipDeviceAttributeWarpSize, device));
     hipStream_t stream;
     HIP_CHECK(hipStreamCreate(&stream));
 
@@ -63,14 +66,14 @@ int main(int argc, char** argv) {
     // so the gap between warmup and measurement kernel is safe.
     *g2c = 0;
     *c2g = 0;
-    pingpong_kernel<<<1, 64, 0, stream>>>(g2c, c2g, warmup);
+    pingpong_kernel<<<1, lanes, 0, stream>>>(g2c, c2g, warmup);
     cpu_pingpong(g2c, c2g, warmup);
     HIP_CHECK(hipStreamSynchronize(stream));
 
     // Measured kernel
     *g2c = 0;
     *c2g = 0;
-    pingpong_kernel<<<1, 64, 0, stream>>>(g2c, c2g, n);
+    pingpong_kernel<<<1, lanes, 0, stream>>>(g2c, c2g, n);
 
     auto t0 = std::chrono::steady_clock::now();
     cpu_pingpong(g2c, c2g, n);

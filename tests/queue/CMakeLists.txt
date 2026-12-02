@@ -39,24 +39,30 @@ add_hip_test(test_queue_mpmc_h2d_concurrent test_mpmc_h2d_concurrent.hip.cpp)
 # CPU→GPU write visibility latency diagnostic
 add_hip_test(test_fg_devmem_latency test_fg_devmem_latency.hip.cpp)
 
-# Push-path ISA (gfx942, compile only; the kernels include header-only invoke):
-# no scratch, ring stores are global_store_dwordx4 with no flat accesses,
-# wave-uniform broadcasts use v_readfirstlane_b32, and no push compares two
-# 64-bit VGPR pairs (a handle left in VGPRs).
+# Compile the same entry points for both native wave sizes.
 if(KIWI_BUILD_INVOKE)
-    set(KIWI_PUSH_ISA ${CMAKE_CURRENT_BINARY_DIR}/isa_push_paths.s)
     file(GLOB_RECURSE KIWI_PUSH_ISA_HEADERS CONFIGURE_DEPENDS
          ${PROJECT_SOURCE_DIR}/include/kiwi/*.hpp)
-    add_custom_command(
-        OUTPUT ${KIWI_PUSH_ISA}
-        COMMAND ${CMAKE_HIP_COMPILER} -x hip --rocm-path=${ROCM_PATH}
-                --offload-arch=gfx942 --cuda-device-only -S -O3 -std=c++17 -DNDEBUG
-                -I${PROJECT_SOURCE_DIR}/include
-                ${CMAKE_CURRENT_SOURCE_DIR}/isa_push_paths.hip.cpp -o ${KIWI_PUSH_ISA}
-        DEPENDS isa_push_paths.hip.cpp ${KIWI_PUSH_ISA_HEADERS}
-        VERBATIM)
-    add_custom_target(queue_push_isa ALL DEPENDS ${KIWI_PUSH_ISA})
-    add_test(NAME test_queue_push_isa
-             COMMAND ${CMAKE_COMMAND} -DASM=${KIWI_PUSH_ISA}
-                     -P ${CMAKE_CURRENT_SOURCE_DIR}/check_push_isa.cmake)
+    set(push_isa_outputs)
+    foreach(arch IN ITEMS gfx942 gfx1100)
+        set(asm ${CMAKE_CURRENT_BINARY_DIR}/isa_push_paths_${arch}.s)
+        add_custom_command(
+            OUTPUT ${asm}
+            COMMAND ${CMAKE_HIP_COMPILER} -x hip --rocm-path=${ROCM_PATH}
+                    --offload-arch=${arch} --cuda-device-only -S -O3 -std=c++17 -DNDEBUG
+                    -I${PROJECT_SOURCE_DIR}/include
+                    ${CMAKE_CURRENT_SOURCE_DIR}/isa_push_paths.hip.cpp -o ${asm}
+            DEPENDS isa_push_paths.hip.cpp ${KIWI_PUSH_ISA_HEADERS}
+            VERBATIM)
+        list(APPEND push_isa_outputs ${asm})
+        if(arch STREQUAL "gfx942")
+            set(isa_test test_queue_push_isa)
+        else()
+            set(isa_test test_queue_push_isa_${arch})
+        endif()
+        add_test(NAME ${isa_test}
+                 COMMAND ${CMAKE_COMMAND} -DASM=${asm} -DARCH=${arch}
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/check_push_isa.cmake)
+    endforeach()
+    add_custom_target(queue_push_isa ALL DEPENDS ${push_isa_outputs})
 endif()

@@ -19,6 +19,7 @@
 #include "qb_common.hpp"
 
 #include <bench_common.hpp>
+#include <kiwi/queue/detail/host_memory.hpp>
 
 #include <immintrin.h>
 
@@ -172,9 +173,9 @@ private:
 //
 //   struct Launcher {
 //     bool fits(const Options& o, int blocks);     // push-cost, throughput
-//     void latency(const LatencyLaunch<A>&);       // 1 block of 64, on l.stream
-//     void push_cost(const PushCostLaunch<A>&);    // l.blocks x 64*waves_per_block
-//     void throughput(const ThroughputLaunch<A>&); // l.blocks x 64*waves_per_block
+//     void latency(const LatencyLaunch<A>&);       // 1 wave, on l.stream
+//     void push_cost(const PushCostLaunch<A>&);    // l.blocks x l.waves_per_block waves
+//     void throughput(const ThroughputLaunch<A>&); // l.blocks x l.waves_per_block waves
 //   };
 //
 // Each kernel's contract is the matching kernel in bench_queue_baselines.hip.cpp
@@ -322,7 +323,7 @@ private:
     std::atomic<bool> ok_{true};
 };
 
-/// Ack flag for the latency modes. "device": fine-grained GPU memory that the
+/// Ack flag for the latency modes. "device": CPU-writable GPU memory that the
 /// host writes over PCIe and the GPU polls locally. "host": coherent host
 /// memory, so every GPU poll is a PCIe read; the RTT is then quantized by the
 /// poll round trip (~1.3 us on MI300X), and which side of a poll the host's
@@ -333,13 +334,14 @@ inline volatile uint64_t* alloc_ack(const std::string& where) {
     if (where == "host")
         QB_HIP_CHECK(hipHostMalloc(&p, sizeof(uint64_t), hipHostMallocCoherent));
     else
-        QB_HIP_CHECK(hipExtMallocWithFlags(&p, sizeof(uint64_t), hipDeviceMallocFinegrained));
+        QB_HIP_CHECK(hipExtMallocWithFlags(&p, sizeof(uint64_t),
+                                           kiwi::queue::detail::device_poll_alloc_flags()));
     auto* ack = static_cast<volatile uint64_t*>(p);
     *ack = 0;
     return ack;
 }
 
-/// Publish the ack. A CPU store to fine-grained VRAM goes through the
+/// Publish the ack. A CPU store to mapped VRAM goes through the
 /// write-combining buffer and can sit there for ~1 ms unless flushed.
 inline void write_ack(volatile uint64_t* ack, uint64_t value) {
     std::atomic_thread_fence(std::memory_order_release);

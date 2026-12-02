@@ -6,7 +6,7 @@
  * @brief Concurrent GPU-CPU tests for queue
  *
  * Tests wave-level push/pop operations, queue full/empty conditions,
- * and in-order delivery using full-wavefront (64 threads) cooperative push.
+ * and in-order delivery using full-wavefront cooperative push.
  * Each message is one 4-byte value (one ring line).
  */
 
@@ -22,7 +22,7 @@
 using namespace kiwi::queue;
 
 // Producer kernel: full wavefront cooperative push of N messages
-// Launch with <<<1, 64>>> (full wavefront).
+// Launch one full wavefront.
 __global__ void producer_kernel(SPSCD2HQueue::DeviceHandle queue, int num_msgs) {
     for (int i = 0; i < num_msgs; ++i) {
         uint32_t val = static_cast<uint32_t>(i);
@@ -57,7 +57,7 @@ TEST(ConcurrentTest, SingleMessage) {
     auto queue = std::make_unique<SPSCD2HQueue>(16);
 
     // Push one message from GPU (full wavefront)
-    producer_kernel<<<1, 64>>>(queue->device_handle(), 1);
+    producer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), 1);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     // Pop on CPU
@@ -77,7 +77,7 @@ TEST(ConcurrentTest, InOrderDelivery) {
     auto queue = std::make_unique<SPSCD2HQueue>(128);
 
     // Push messages from GPU (full wavefront)
-    producer_kernel<<<1, 64>>>(queue->device_handle(), NUM_MSGS);
+    producer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), NUM_MSGS);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     // Pop and verify order
@@ -104,7 +104,7 @@ TEST(ConcurrentTest, QueueFull) {
     KIWI_HIP_CHECK(hipMalloc(&push_count_device, sizeof(int)));
 
     // Try to overfill queue (full wavefront)
-    fill_queue_kernel<<<1, 64>>>(queue->device_handle(), CAPACITY, push_count_device);
+    fill_queue_kernel<<<1, wavefront_size()>>>(queue->device_handle(), CAPACITY, push_count_device);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     int push_count;
@@ -141,7 +141,7 @@ TEST(ConcurrentTest, WrapAround) {
 
     // Launch producer in background (full wavefront)
     std::thread producer([&]() {
-        producer_kernel<<<1, 64>>>(queue->device_handle(), TOTAL_MSGS);
+        producer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), TOTAL_MSGS);
         KIWI_HIP_CHECK(hipDeviceSynchronize());
     });
 
@@ -175,7 +175,7 @@ TEST(ConcurrentTest, EpochIncrement) {
     auto queue = std::make_unique<SPSCD2HQueue>(CAPACITY);
 
     // Push and pop CAPACITY messages (one full cycle, full wavefront)
-    producer_kernel<<<1, 64>>>(queue->device_handle(), CAPACITY);
+    producer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), CAPACITY);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     for (int i = 0; i < CAPACITY; ++i) {
@@ -187,7 +187,7 @@ TEST(ConcurrentTest, EpochIncrement) {
     }
 
     // Push another batch (should have epoch 1 now)
-    producer_kernel<<<1, 64>>>(queue->device_handle(), CAPACITY);
+    producer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), CAPACITY);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     // Pop and verify

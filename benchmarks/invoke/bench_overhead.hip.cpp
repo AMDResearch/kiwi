@@ -49,7 +49,7 @@ __device__ __forceinline__ uint64_t gpu_clock_ticks() {
 }
 
 // Kernel that measures individual invoke operation overhead
-// Launch with <<<1, 64>>>. Full wavefront cooperative push.
+// Launch with <<<1, kiwi::queue::wavefront_size()>>>. Full wavefront cooperative push.
 // Stores timing data in device memory for later analysis.
 __global__ void timed_invoke_kernel(DeviceContext<>* ctx,
                                     uint8_t callback_id,
@@ -106,16 +106,16 @@ void launch_timed(const ExperimentParams& params, DeviceContext<>* ctx, uint8_t 
                   int calls, uint64_t* times, int warmup_calls, hipStream_t stream) {
     if (params.lanes > 0) {
         require_no_scratch(timed_invoke_lane_masked_kernel, "timed_invoke_lane_masked_kernel");
-        timed_invoke_lane_masked_kernel<<<1, 64, 0, stream>>>(ctx, callback_id, calls,
+        timed_invoke_lane_masked_kernel<<<1, kiwi::queue::wavefront_size(), 0, stream>>>(ctx, callback_id, calls,
                                                               params.lanes, times, warmup_calls);
     } else {
         require_no_scratch(timed_invoke_kernel, "timed_invoke_kernel");
-        timed_invoke_kernel<<<1, 64, 0, stream>>>(ctx, callback_id, calls, times, warmup_calls);
+        timed_invoke_kernel<<<1, kiwi::queue::wavefront_size(), 0, stream>>>(ctx, callback_id, calls, times, warmup_calls);
     }
 }
 
 // Simple invoke kernel without timing (for pre-filling or throughput tests)
-// Launch with <<<1, 64>>>. Full wavefront cooperative push.
+// Launch with <<<1, kiwi::queue::wavefront_size()>>>. Full wavefront cooperative push.
 __global__ void simple_invoke_kernel(DeviceContext<>* ctx,
                                      uint8_t callback_id,
                                      int num_msgs,
@@ -331,7 +331,7 @@ void benchmark_inter_arrival(const ExperimentParams& params) {
 
     // Launch simple invoke kernel
     require_no_scratch(simple_invoke_kernel, "simple_invoke_kernel");
-    simple_invoke_kernel<<<1, 64>>>(ctx.device_context(), callback_id, params.num_messages, nullptr);
+    simple_invoke_kernel<<<1, kiwi::queue::wavefront_size()>>>(ctx.device_context(), callback_id, params.num_messages, nullptr);
 
     // CPU consumer - process callbacks
     while (expected.load() < static_cast<uint32_t>(params.num_messages)) {
@@ -384,6 +384,10 @@ int main(int argc, char** argv) {
 
     // Parse command line
     CLI11_PARSE(app, argc, argv);
+    if (params.lanes > kiwi::queue::wavefront_size()) {
+        std::cerr << "ERROR: --lanes exceeds the native wave size\n";
+        return 1;
+    }
     if (params.lanes > params.queue_capacity) {
         std::cerr << "ERROR: one invoke_lane_masked() call takes " << params.lanes
                   << " lines, more than a " << params.queue_capacity

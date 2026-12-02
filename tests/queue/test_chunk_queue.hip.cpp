@@ -38,7 +38,7 @@ constexpr int kSeqBits = 20;
 
 /// Header-only, partial and whole words, 1 to 16 lines, and the KIWI-EP /
 /// kiwi-p2p descriptor sizes.
-constexpr int kSizes[] = {0, 1, 4, 8, 13, 24, 32, 33, 48, 56, 64, 100, 168, 255, 448, 512};
+constexpr int kSizes[] = {0, 1, 4, 8, 13, 24, 32, 33, 48, 56, 64, 100, 168, 255, 256, 257, 448, 511, 512};
 constexpr int kNumSizes = sizeof(kSizes) / sizeof(kSizes[0]);
 
 /// Payload word k of the message with key `key`.
@@ -55,7 +55,7 @@ __host__ __device__ inline uint64_t msg_key(uint32_t wave, uint32_t seq) {
 
 /// Message (wave, seq): a size from kSizes; in a ring too small for it, the
 /// largest size that fits. With path = seq % 4, every size meets every path
-/// in 256 messages.
+/// over successive cycles.
 __host__ __device__ inline int msg_size(uint32_t wave, uint32_t seq, size_t cap) {
     const int bytes = kSizes[(seq * 5 + wave * 3 + seq / kNumSizes) % kNumSizes];
     if (message_lines(bytes) <= cap) return bytes;
@@ -91,29 +91,29 @@ __device__ bool push_reg_any(H& h, int bytes, uint64_t key, uint32_t meta,
 }
 
 /// One push attempt of message `key` through `path`. `lds` and `global` are
-/// this wave's 64-word staging rows; lane l stages word 63 - l, so the push
+/// this wave's 64-word staging rows, staged in reverse lane order so the push
 /// reads words written by other lanes.
 template <typename H>
 __device__ bool push_message(H& h, Path path, int bytes, uint64_t key, uint32_t meta,
                              uint64_t* lds, uint64_t* global) {
     const int lane = static_cast<int>(__lane_id());
-    const int k = kMaxWords - 1 - lane;
     switch (path) {
         case kReg:
             return push_reg_any(h, bytes, key, meta, std::make_index_sequence<kNumSizes>{});
         case kShared:
-            lds[k] = word(key, k);
+            for (int k = kMaxWords - 1 - lane; k >= 0; k -= warpSize) lds[k] = word(key, k);
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
             __builtin_amdgcn_wave_barrier();
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
             return h.push_shared(lds, bytes, meta);
         case kGlobal:
-            global[k] = word(key, k);
+            for (int k = kMaxWords - 1 - lane; k >= 0; k -= warpSize) global[k] = word(key, k);
             __threadfence_block();
             __builtin_amdgcn_wave_barrier();
             return h.push_global(global, bytes, meta);
         default:
-            return h.push_lanes(word(key, lane), bytes, meta);
+            if (bytes <= warpSize * 8) return h.push_lanes(word(key, lane), bytes, meta);
+            return h.push_lanes(word(key, lane), word(key, lane + warpSize), bytes, meta);
     }
 }
 
@@ -123,8 +123,8 @@ template <typename H>
 __global__ void producer_kernel(H h, uint32_t first_wave, uint32_t first_seq, int msgs,
                                 size_t cap, uint64_t* rows) {
     __shared__ uint64_t lds[4][kMaxWords];
-    const uint32_t local = threadIdx.x / 64;
-    const uint32_t wave = first_wave + blockIdx.x * (blockDim.x / 64) + local;
+    const uint32_t local = threadIdx.x / warpSize;
+    const uint32_t wave = first_wave + blockIdx.x * (blockDim.x / warpSize) + local;
     for (uint32_t seq = first_seq; seq < first_seq + msgs; ++seq) {
         const auto path = static_cast<Path>(seq % 4);
         while (!push_message(h, path, msg_size(wave, seq, cap), msg_key(wave, seq),
@@ -200,7 +200,7 @@ void run(const Stream& r) {
     for (int launch = 0; launch < r.launches; ++launch) {
         const uint32_t first_wave = r.overlap ? launch * waves : 0;
         const uint32_t first_seq = r.overlap ? 0 : launch * r.msgs;
-        producer_kernel<<<r.blocks, 64 * r.waves_per_block, 0, streams[launch % streams.size()]>>>(
+        producer_kernel<<<r.blocks, wavefront_size() * r.waves_per_block, 0, streams[launch % streams.size()]>>>(
             q.device_handle(), first_wave, first_seq, r.msgs, r.capacity, rows);
         HIP_OK(hipGetLastError());
         if (r.overlap) continue;
@@ -252,7 +252,7 @@ uint64_t published_index(const H& h) {
     uint64_t* d_out = nullptr;
     uint64_t value = ~uint64_t{0};
     EXPECT_EQ(hipMalloc(&d_out, sizeof(value)), hipSuccess);
-    read_published_kernel<<<1, 64>>>(h, d_out);
+    read_published_kernel<<<1, wavefront_size()>>>(h, d_out);
     EXPECT_EQ(hipMemcpy(&value, d_out, sizeof(value), hipMemcpyDeviceToHost), hipSuccess);
     EXPECT_EQ(hipFree(d_out), hipSuccess);
     return value;
@@ -290,7 +290,7 @@ TEST(ChunkLayout, SignalWordAndFootprint) {
 // pop() throws and consumes nothing.
 TYPED_TEST(ChunkQueue, OversizedHeaderThrows) {
     TypeParam q(4);
-    write_chunk0_kernel<<<1, 64>>>(q.device_handle(), kMaxMessageBytes + 8);
+    write_chunk0_kernel<<<1, wavefront_size()>>>(q.device_handle(), kMaxMessageBytes + 8);
     HIP_OK(hipDeviceSynchronize());
     uint8_t buf[kMaxMessageBytes];
     EXPECT_THROW(q.pop(buf), queue_error);
@@ -342,7 +342,7 @@ TYPED_TEST(ChunkQueue, PublishesConsumerIndexOnEveryPop) {
     uint64_t* rows = nullptr;
     HIP_OK(hipMalloc(&rows, kMaxWords * sizeof(uint64_t)));
     const auto h = q.device_handle();
-    producer_kernel<<<1, 64>>>(h, 0, 0, kMsgs, 16, rows);
+    producer_kernel<<<1, wavefront_size()>>>(h, 0, 0, kMsgs, 16, rows);
     HIP_OK(hipDeviceSynchronize());
     HIP_OK(hipFree(rows));
     EXPECT_EQ(published_index(h), 0u);
@@ -399,7 +399,7 @@ TEST(ChunkQueueBackpressure, SpscFullRingRefusesAndRecovers) {
         const uint64_t fit = 16 / message_lines(bytes);
         SPSCD2HQueue q(16);
         for (int launch = 0; launch < 2; ++launch) {
-            fill_kernel<<<1, 64>>>(q.device_handle(), bytes, d_out);
+            fill_kernel<<<1, wavefront_size()>>>(q.device_handle(), bytes, d_out);
             uint64_t out[2];
             HIP_OK(hipMemcpy(out, d_out, sizeof(out), hipMemcpyDeviceToHost));
             EXPECT_EQ(out[0], fit);
@@ -425,7 +425,7 @@ TEST(ChunkQueueBackpressure, MpscFullRingWaitsForConsumer) {
     MPSCD2HQueue q(16);
     hipStream_t s;
     HIP_OK(hipStreamCreate(&s));
-    mpsc_fill_kernel<<<kWaves, 64, 0, s>>>(q.device_handle(), kMsgs);
+    mpsc_fill_kernel<<<kWaves, wavefront_size(), 0, s>>>(q.device_handle(), kMsgs);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_EQ(hipStreamQuery(s), hipErrorNotReady);
     std::vector<int> next(kWaves, 0);
@@ -524,7 +524,7 @@ TYPED_TEST(ChunkQueue, LateChunkIsNeverConsumed) {
         SCOPED_TRACE(::testing::Message() << "victim " << victim << " late_half " << late_half);
         TypeParam q(16);
         auto ps = q.host_poll_state();
-        fault_kernel<<<1, 64>>>(q.device_handle(), victim, late_half);
+        fault_kernel<<<1, wavefront_size()>>>(q.device_handle(), victim, late_half);
         int torn = 0, detected = 0;
         alignas(8) uint8_t buf[kMaxMessageBytes];
         uint64_t expect[kFaultBytes / 8];

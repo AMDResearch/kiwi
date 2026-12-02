@@ -37,7 +37,7 @@ struct ExperimentParams {
 
 // Ping-pong kernel: GPU pops then acks. No GPU-side timing — CPU measures round-trip.
 // Mirror of GPU→CPU bench where GPU (producer) measures; here CPU (producer) measures.
-// Launch with <<<1, 64>>>.
+// Launch one full wavefront.
 __global__ void ping_pong_pop_kernel(
     SPSCH2DQueue::DeviceHandle queue,
     volatile uint64_t* ack_flag,    // GPU writes ack here (pinned host mem)
@@ -112,7 +112,7 @@ void benchmark_ping_pong_latency(const ExperimentParams& params) {
         KIWI_HIP_CHECK(hipHostMalloc((void**)&warmup_ack, sizeof(uint64_t), hipHostMallocCoherent));
         *warmup_ack = 0;
 
-        ping_pong_pop_kernel<<<1, 64, 0, stream>>>(
+        ping_pong_pop_kernel<<<1, wavefront_size(), 0, stream>>>(
             warmup_queue->device_handle(), warmup_ack, warmup
         );
         uint8_t buf[56] = {};
@@ -127,7 +127,7 @@ void benchmark_ping_pong_latency(const ExperimentParams& params) {
     }
 
     // Measured phase — CPU times each push+wait_for_ack round-trip
-    ping_pong_pop_kernel<<<1, 64, 0, stream>>>(
+    ping_pong_pop_kernel<<<1, wavefront_size(), 0, stream>>>(
         queue->device_handle(), ack_flag, measured
     );
 
@@ -194,7 +194,7 @@ int main(int argc, char** argv) {
                  "Verbose output");
 
     app.add_flag("--device-slots", params.device_slots,
-                 "Use fine-grained device VRAM for queue slots (default: host coherent)");
+                 "Use CPU-writable device VRAM for queue slots (default: host coherent)");
 
     CLI11_PARSE(app, argc, argv);
 

@@ -40,8 +40,6 @@ using namespace kiwi::queue;
 
 namespace {
 
-constexpr int kLanes = 64;
-
 __host__ __device__ inline uint64_t mix(uint64_t z) {
     z += 0x9e3779b97f4a7c15ull;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
@@ -114,13 +112,14 @@ __host__ __device__ inline Kind step_kind(uint32_t wave, uint32_t step, bool mix
 /// The active mask of a masked step: random lanes, a prefix, one lane, the
 /// odd lanes, or a suffix (prefixes and suffixes may be empty or the whole
 /// wave).
-__host__ __device__ inline bool lane_pred(uint32_t wave, uint32_t step, uint32_t lane) {
+__host__ __device__ inline bool lane_pred(uint32_t wave, uint32_t step, uint32_t lane,
+                                          uint32_t lanes) {
     const uint64_t h = step_hash(wave, step);
-    const uint32_t n = static_cast<uint32_t>((h >> 16) % 65);
+    const uint32_t n = static_cast<uint32_t>((h >> 16) % (lanes + 1));
     switch ((h >> 8) % 5) {
         case 0: return (mix(h ^ lane) & 1) != 0;
         case 1: return lane < n;
-        case 2: return lane == n % 64;
+        case 2: return lane == n % lanes;
         case 3: return (lane & 1) != 0;
         default: return lane >= n;
     }
@@ -129,11 +128,12 @@ __host__ __device__ inline bool lane_pred(uint32_t wave, uint32_t step, uint32_t
 /// Active lanes of a lane-masked step (kWave: every lane; kMasked:
 /// lane_pred()), cut to the lowest `cap` of them so that one line per lane
 /// fits a call into a `cap`-line ring.
-__host__ __device__ inline uint64_t active_mask(uint32_t wave, uint32_t step, Kind k, size_t cap) {
+__host__ __device__ inline uint64_t active_mask(uint32_t wave, uint32_t step, Kind k, size_t cap,
+                                                uint32_t lanes) {
     uint64_t mask = 0;
     uint64_t n = 0;
-    for (uint32_t lane = 0; lane < static_cast<uint32_t>(kLanes) && n < cap; ++lane) {
-        if (k == kWave || lane_pred(wave, step, lane)) {
+    for (uint32_t lane = 0; lane < lanes && n < cap; ++lane) {
+        if (k == kWave || lane_pred(wave, step, lane, lanes)) {
             mask |= uint64_t{1} << lane;
             ++n;
         }
@@ -158,8 +158,8 @@ __host__ __device__ inline uint32_t msg_bytes(uint32_t meta, uint32_t max_bytes,
 
 /// Index of message (wave, step, lane) in the per-message arrays.
 __host__ __device__ inline size_t msg_index(uint32_t wave, uint32_t step, uint32_t lane,
-                                            int total_steps) {
-    return (static_cast<size_t>(wave) * total_steps + step) * kLanes + lane;
+                                            int total_steps, uint32_t lanes) {
+    return (static_cast<size_t>(wave) * total_steps + step) * lanes + lane;
 }
 
 /// The whole wave calls push_lane_masked() until it succeeds (SPSC returns
@@ -171,7 +171,7 @@ __device__ void push_lane(P& p, uint32_t wave, uint32_t step, size_t cap, Kind k
     const uint32_t lane = __lane_id();
     const uint32_t meta = tag(wave, step, lane);
     const Msg<W, R> m = make_msg<W, R>(meta);
-    const uint64_t mask = active_mask(wave, step, k, cap);
+    const uint64_t mask = active_mask(wave, step, k, cap, warpSize);
     const bool active = (mask >> lane) & 1;
     const uint32_t bytes = active ? msg_bytes(meta, sizeof(m), lane_budget(mask, cap)) : ~lane;
     while (!p.push_lane_masked(m, bytes, meta, active)) {}
@@ -182,7 +182,7 @@ template <typename P>
 __device__ void push_collective(P& p, uint32_t wave, uint32_t step, size_t cap) {
     const uint32_t meta = tag(wave, step, 0);
     const uint32_t bytes = msg_bytes(meta, kMaxMessageBytes, cap);
-    while (!p.push_lanes(word(meta, static_cast<int>(__lane_id())), bytes, meta)) {}
+    while (!p.push_lanes(word(meta, __lane_id()), word(meta, __lane_id() + warpSize), bytes, meta)) {}
 }
 
 /// Wave w runs steps first_step .. first_step + steps - 1. SPSC: a launch
@@ -192,7 +192,7 @@ template <typename Q, int W, int R, bool Mixed>
 __global__ void producer_kernel(typename Q::DeviceHandle h, typename Q::DeviceHandle* saved,
                                 bool resume, uint32_t first_step, int steps, size_t cap) {
     constexpr bool kSpsc = std::is_same_v<Q, SPSCD2HQueue>;
-    const uint32_t wave = blockIdx.x * (blockDim.x / kLanes) + threadIdx.x / kLanes;
+    const uint32_t wave = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
     if (kSpsc && resume) h = detail::wave_uniform(*saved);
     for (uint32_t step = first_step; step < first_step + steps; ++step) {
         const Kind k = step_kind(wave, step, Mixed);
@@ -219,6 +219,7 @@ struct Checker {
     size_t cap;
     uint32_t lane_max_bytes;
     bool mixed;
+    const uint32_t lanes = wavefront_size();
     std::vector<uint8_t> status;  ///< per message index: 0 not pushed, 1 expected, 2 popped
     std::vector<int64_t> last_step;
     std::vector<int> last_lane;
@@ -227,7 +228,7 @@ struct Checker {
 
     Checker(int waves, int total_steps_, size_t cap_, uint32_t lane_max_bytes_, bool mixed_)
         : total_steps(total_steps_), cap(cap_), lane_max_bytes(lane_max_bytes_), mixed(mixed_),
-          status(static_cast<size_t>(waves) * total_steps * kLanes, 0), last_step(waves, -1),
+          status(static_cast<size_t>(waves) * total_steps * lanes, 0), last_step(waves, -1),
           last_lane(waves, -1) {}
 
     int waves() const { return static_cast<int>(last_step.size()); }
@@ -239,10 +240,10 @@ struct Checker {
         for (uint32_t w = 0; w < static_cast<uint32_t>(waves()); ++w) {
             for (uint32_t s = first; s < first + steps; ++s) {
                 const Kind k = step_kind(w, s, mixed);
-                const uint64_t mask = k == kCollective ? 1 : active_mask(w, s, k, cap);
-                for (uint32_t lane = 0; lane < kLanes; ++lane) {
+                const uint64_t mask = k == kCollective ? 1 : active_mask(w, s, k, cap, lanes);
+                for (uint32_t lane = 0; lane < lanes; ++lane) {
                     if (((mask >> lane) & 1) == 0) continue;
-                    status[msg_index(w, s, lane, total_steps)] = 1;
+                    status[msg_index(w, s, lane, total_steps, lanes)] = 1;
                     ++n;
                 }
             }
@@ -253,18 +254,18 @@ struct Checker {
     void check(uint32_t meta, size_t bytes, const uint8_t* buf, size_t buf_size) {
         const Tag t = untag(meta);
         if (t.wave >= static_cast<uint32_t>(waves()) ||
-            t.step >= static_cast<uint32_t>(total_steps)) {
+            t.step >= static_cast<uint32_t>(total_steps) || t.lane >= lanes) {
             ++errors;
             return;
         }
-        const size_t i = msg_index(t.wave, t.step, t.lane, total_steps);
+        const size_t i = msg_index(t.wave, t.step, t.lane, total_steps, lanes);
         errors += status[i] != 1;  // unexpected or duplicated
         status[i] = 2;
         const Kind k = step_kind(t.wave, t.step, mixed);
         const uint32_t want =
             k == kCollective ? msg_bytes(meta, kMaxMessageBytes, cap)
                              : msg_bytes(meta, lane_max_bytes,
-                                         lane_budget(active_mask(t.wave, t.step, k, cap), cap));
+                                         lane_budget(active_mask(t.wave, t.step, k, cap, lanes), cap));
         uint64_t expect[kMaxMessageBytes / 8];
         for (int k = 0; k < static_cast<int>(kMaxMessageBytes / 8); ++k) expect[k] = word(meta, k);
         bool good = bytes == want && std::memcmp(buf, expect, bytes) == 0;
@@ -335,7 +336,7 @@ void run(const Run& r) {
         const int64_t count = c.expect(first, r.steps);
         const bool resume = kSpsc && launch % 2 == 1;
         const auto h = resume ? typename Q::DeviceHandle{} : q.device_handle();
-        producer_kernel<Q, W, R, Mixed><<<r.blocks, kLanes * r.waves_per_block, 0, s>>>(
+        producer_kernel<Q, W, R, Mixed><<<r.blocks, c.lanes * r.waves_per_block, 0, s>>>(
             h, saved, resume, first, r.steps, r.capacity);
         HIP_OK(hipGetLastError());
         if (r.delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(r.delay_ms));
@@ -359,7 +360,7 @@ void run(const Run& r) {
 }
 
 /// One wave on a fresh 64-line queue: collective pushes of 0, 33, 512 and 8
-/// bytes (1, 2, 16, 1 lines), a push_lane_masked() with lanes 1, 5 and 63
+/// bytes (1, 2, 16, 1 lines), a push_lane_masked() with lanes 1, 5 and the last lane
 /// active, of 8, 100 and 0 bytes (1, 4, 1 lines), then a collective 8-byte
 /// push. Inactive lanes pass lengths past their message and the ring.
 /// Lane 0 stores the handle and the push_lane_masked() result at the end.
@@ -367,7 +368,7 @@ template <typename H>
 __global__ void order_kernel(H h, H* out, bool* pushed) {
     const uint32_t lane = __lane_id();
     auto collective = [&](uint32_t i, uint32_t bytes) {
-        while (!h.push_lanes(word(i, lane), bytes, i)) {}
+        while (!h.push_lanes(word(i, lane), word(i, lane + warpSize), bytes, i)) {}
     };
     collective(0, 0);
     collective(1, 33);
@@ -376,8 +377,8 @@ __global__ void order_kernel(H h, H* out, bool* pushed) {
     const uint32_t meta = 4 << 8 | lane;
     const Msg<16, 0> m = make_msg<16, 0>(meta);
     const bool ok = h.push_lane_masked(
-        m, lane == 1 ? 8 : lane == 5 ? 100 : lane == 63 ? 0 : 4096 + lane, meta,
-        lane == 1 || lane == 5 || lane == 63);
+        m, lane == 1 ? 8 : lane == 5 ? 100 : lane == warpSize - 1 ? 0 : 4096 + lane, meta,
+        lane == 1 || lane == 5 || lane == warpSize - 1);
     collective(5, 8);
     if (lane == 0) {
         *out = h;
@@ -417,7 +418,8 @@ __global__ void short_kernel(SPSCD2HQueue::DeviceHandle h, SPSCD2HQueue::DeviceH
 
 /// What a trap kernel does (wrong).
 enum Fault : int {
-    kPartialWave,  ///< lanes 0-31 call push_lane_masked()
+    kSingleWord,   ///< one raw word per lane
+    kPartialWave,  ///< half the lanes call push_lane_masked()
     kBytesPastT,   ///< lane 7 passes bytes = sizeof(T) + 1, still one line
     kCall,         ///< lanes [0, lanes) push `bytes` bytes each
 };
@@ -427,8 +429,11 @@ __global__ void fault_kernel(H h, Fault f, uint32_t lanes, uint32_t bytes) {
     const uint32_t lane = __lane_id();
     const Msg<64, 0> m = make_msg<64, 0>(lane);  // up to 512 B, 16 lines
     switch (f) {
+        case kSingleWord:
+            h.push_lanes(0, bytes, 0);
+            break;
         case kPartialWave:
-            if (lane < 32) h.push_lane_masked(m, 8, 0, true);
+            if (lane < warpSize / 2) h.push_lane_masked(m, 8, 0, true);
             break;
         case kBytesPastT: {
             // 9 bytes take one line, so only the bytes > sizeof(T) check can
@@ -455,7 +460,7 @@ template __global__ void fault_kernel(MPSCD2HQueue::DeviceHandle, Fault, uint32_
 template <typename Q>
 void push_fault(size_t capacity, Fault f, uint32_t lanes = 0, uint32_t bytes = 0) {
     Q q(capacity);
-    fault_kernel<<<1, kLanes>>>(q.device_handle(), f, lanes, bytes);
+    fault_kernel<<<1, wavefront_size()>>>(q.device_handle(), f, lanes, bytes);
     if (hipDeviceSynchronize() != hipSuccess) std::abort();
     std::exit(0);
 }
@@ -485,6 +490,18 @@ TYPED_TEST(PushLaneMaskedDeathTest, PartialWaveTrapsInDebug) {
 #endif
 }
 
+// The one-word overload must reject any payload its lanes cannot supply.
+TYPED_TEST(PushLaneMaskedDeathTest, SingleWordPayloadLimit) {
+#if defined(__HIP_DEVICE_COMPILE__) || !GTEST_HAS_DEATH_TEST
+    GTEST_SKIP() << "needs death tests";
+#else
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const uint32_t bytes = wavefront_size() * sizeof(uint64_t);
+    EXPECT_EXIT(push_fault<TypeParam>(32, kSingleWord, 0, bytes), ::testing::ExitedWithCode(0), "");
+    EXPECT_DEATH(push_fault<TypeParam>(32, kSingleWord, 0, bytes + 1), "");
+#endif
+}
+
 // An active lane's bytes > sizeof(T) traps in every build.
 TYPED_TEST(PushLaneMaskedDeathTest, BytesPastMessageTraps) {
 #if defined(__HIP_DEVICE_COMPILE__) || !GTEST_HAS_DEATH_TEST
@@ -495,10 +512,8 @@ TYPED_TEST(PushLaneMaskedDeathTest, BytesPastMessageTraps) {
 #endif
 }
 
-// A call whose active lanes need capacity + 1 lines traps in every build, on
-// an empty ring too; a call of exactly `capacity` lines goes through. The
-// largest call, 64 x 16 lines, fills a 1024-line ring exactly, so no call can
-// be too long from 1024 lines on.
+// Calls exceeding capacity trap even on an empty ring. A full wave of
+// maximum-size messages exactly fills a warpSize * 16 line ring.
 TYPED_TEST(PushLaneMaskedDeathTest, CallLongerThanRingTraps) {
 #if defined(__HIP_DEVICE_COMPILE__) || !GTEST_HAS_DEATH_TEST
     GTEST_SKIP() << "needs death tests";
@@ -509,12 +524,14 @@ TYPED_TEST(PushLaneMaskedDeathTest, CallLongerThanRingTraps) {
     EXPECT_DEATH(push_fault<TypeParam>(1, kCall, 1, 64), "");       // 2 lines
     EXPECT_DEATH(push_fault<TypeParam>(16, kCall, 17, 8), "");      // 17 lines
     EXPECT_DEATH(push_fault<TypeParam>(64, kCall, 13, 160), "");    // 65 lines
-    EXPECT_DEATH(push_fault<TypeParam>(512, kCall, 57, 288), "");   // 513 lines
+    const uint32_t lanes = wavefront_size();
+    const uint32_t cap = lanes * 8;
+    EXPECT_DEATH(push_fault<TypeParam>(cap, kCall, cap / 9 + 1, 288), "");
     EXPECT_EXIT(push_fault<TypeParam>(1, kCall, 1, 32), ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(push_fault<TypeParam>(16, kCall, 16, 8), ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(push_fault<TypeParam>(64, kCall, 64, 8), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(push_fault<TypeParam>(lanes, kCall, lanes, 8), ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(push_fault<TypeParam>(512, kCall, 32, 512), ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(push_fault<TypeParam>(1024, kCall, 64, 512), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(push_fault<TypeParam>(lanes * 16, kCall, lanes, 512), ::testing::ExitedWithCode(0), "");
 #endif
 }
 
@@ -528,7 +545,7 @@ TYPED_TEST(PushLaneMasked, LaneOrderWithActiveMask) {
     bool* d_pushed = nullptr;
     HIP_OK(hipMalloc(&d_out, sizeof(Handle)));
     HIP_OK(hipMalloc(&d_pushed, sizeof(bool)));
-    order_kernel<<<1, kLanes>>>(q.device_handle(), d_out, d_pushed);
+    order_kernel<<<1, wavefront_size()>>>(q.device_handle(), d_out, d_pushed);
     HIP_OK(hipDeviceSynchronize());
     Handle out{};
     bool pushed = false;
@@ -542,9 +559,10 @@ TYPED_TEST(PushLaneMasked, LaneOrderWithActiveMask) {
     }
 
     // Popped in claim order with the pushed lengths, metadata and payloads.
+    const uint32_t last_lane = wavefront_size() - 1;
     const std::pair<uint32_t, size_t> want[] = {{0, 0},           {1, 33},          {2, 512},
                                                 {3, 8},           {4 << 8 | 1, 8},  {4 << 8 | 5, 100},
-                                                {4 << 8 | 63, 0}, {5, 8}};
+                                                {4u << 8 | last_lane, 0}, {5, 8}};
     alignas(8) uint8_t buf[kMaxMessageBytes];
     for (const auto& [meta, bytes] : want) {
         SCOPED_TRACE(meta);
@@ -572,7 +590,7 @@ TEST(PushLaneMaskedSpsc, ShortCallReturnsFalseAndWritesNothing) {
     bool* d_results = nullptr;
     HIP_OK(hipMalloc(&saved, sizeof(*saved)));
     HIP_OK(hipMalloc(&d_results, 4 * sizeof(bool)));
-    short_kernel<<<1, kLanes>>>(q.device_handle(), saved, false, d_results);
+    short_kernel<<<1, wavefront_size()>>>(q.device_handle(), saved, false, d_results);
     HIP_OK(hipDeviceSynchronize());
     bool results[4] = {};
     SPSCD2HQueue::DeviceHandle h{};
@@ -587,7 +605,7 @@ TEST(PushLaneMaskedSpsc, ShortCallReturnsFalseAndWritesNothing) {
     // The retries wait while the ring is full and nobody pops.
     hipStream_t s;
     HIP_OK(hipStreamCreate(&s));
-    short_kernel<<<1, kLanes, 0, s>>>(SPSCD2HQueue::DeviceHandle{}, saved, true, d_results);
+    short_kernel<<<1, wavefront_size(), 0, s>>>(SPSCD2HQueue::DeviceHandle{}, saved, true, d_results);
     HIP_OK(hipGetLastError());
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_EQ(hipStreamQuery(s), hipErrorNotReady);

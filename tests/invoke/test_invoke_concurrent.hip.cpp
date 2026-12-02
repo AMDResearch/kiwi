@@ -10,10 +10,12 @@
 #include <thread>
 #include <chrono>
 
+using kiwi::queue::wavefront_size;
+
 using DeviceContext = kiwi::invoke::DeviceContext<>;
 
 // Simple signal kernel - no arguments
-// Full wavefront: all 64 threads participate in invoke
+// The whole wave participates in invoke.
 __global__ void signal_kernel(
     DeviceContext* ctx,
     uint8_t callback_id
@@ -38,7 +40,7 @@ __global__ void repeat_signal_kernel(
 }
 
 // Sensor data kernel - 2 arguments
-// Full wavefront: all 64 threads participate in invoke
+// The whole wave participates in invoke.
 __global__ void sensor_kernel(
     DeviceContext* ctx,
     uint8_t callback_id,
@@ -52,7 +54,7 @@ __global__ void sensor_kernel(
 }
 
 // Multi-endpoint kernel - explicit routing via DeviceContext
-// Full wavefront: all 64 threads participate in invoke
+// The whole wave participates in invoke.
 // Note: handles are cached in local vars so producer_index persists across iterations
 __global__ void multi_endpoint_kernel(
     DeviceContext* ctx,
@@ -74,7 +76,7 @@ __global__ void multi_endpoint_kernel(
 }
 
 // Error reporting kernel - 3 arguments
-// Full wavefront: all 64 threads participate in invoke
+// The whole wave participates in invoke.
 __global__ void error_kernel(
     DeviceContext* ctx,
     uint8_t callback_id,
@@ -95,11 +97,12 @@ struct LargePayload {
     uint32_t data[13];  // Total: 8 + 52 = 60 bytes
 };
 
+template <size_t Bytes>
 struct PartialMessagePayload {
-    uint8_t bytes[64];
+    uint8_t bytes[Bytes];
 };
 
-// Full wavefront: all 64 threads participate in invoke
+// The whole wave participates in invoke.
 __global__ void complex_kernel(
     DeviceContext* ctx,
     uint8_t callback_id,
@@ -116,27 +119,28 @@ __global__ void complex_kernel(
     }
 }
 
-// Write one two-line invoke message in two steps: the chunks of line 0
-// (lanes 0-3, including chunk 0 with the length and callback id) first, the
-// chunks of line 1 (lanes 4-7) in a later launch. In between, the message is
-// ready() but not whole.
-__global__ void publish_message_lines(
-    kiwi::queue::SPSCD2HQueue::DeviceHandle queue,
-    uint8_t callback_id,
-    PartialMessagePayload payload,
-    bool second_line
-) {
-    const uint64_t word = kiwi::queue::detail::select_lane_word(payload);
+// Publish the last line in a separate launch so progress() sees a partial message.
+template <size_t Bytes>
+__global__ void publish_message_lines(kiwi::queue::SPSCD2HQueue::DeviceHandle queue,
+                                      uint8_t callback_id, PartialMessagePayload<Bytes> payload,
+                                      bool last_line) {
+    using namespace kiwi::queue;
+    constexpr auto lines = message_lines(Bytes);
+    auto publish = [&](unsigned chunk, uint64_t word) {
+        if ((chunk / detail::kChunksPerLine == lines - 1) == last_line) {
+            detail::write_chunk(queue.chunks, queue.log2_capacity, queue.producer_index,
+                                chunk, word, Bytes, callback_id, lines);
+        }
+    };
     const unsigned lane = __lane_id();
-    if ((lane >= 4) == second_line) {
-        kiwi::queue::detail::write_message(
-            queue.chunks, queue.log2_capacity, queue.producer_index, word,
-            sizeof(payload), callback_id, kiwi::queue::message_lines(sizeof(payload)));
+    publish(lane, detail::select_lane_word(payload));
+    if (warpSize == 32 && Bytes > 32 * detail::kChunkPayloadBytes) {
+        publish(lane + 32, detail::select_lane_word<32>(payload));
     }
 }
 
 // Multiple callbacks kernel
-// Full wavefront: all 64 threads participate in invoke
+// The whole wave participates in invoke.
 __global__ void multi_callback_kernel(
     DeviceContext* ctx,
     uint8_t cb1,
@@ -157,7 +161,7 @@ TEST(KiwiInvokeConcurrentTest, SimpleSignal) {
     std::function<void()> func = [&]() { counter++; };
     uint8_t callback_id = ctx.register_callback(func);
 
-    signal_kernel<<<1, 64>>>(ctx.device_context(), callback_id);
+    signal_kernel<<<1, wavefront_size()>>>(ctx.device_context(), callback_id);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     size_t executed = ctx.progress(0);
@@ -177,7 +181,7 @@ TEST(KiwiInvokeConcurrentTest, SensorData) {
     };
     uint8_t callback_id = ctx.register_callback<uint32_t, float>(func);
 
-    sensor_kernel<<<1, 64>>>(ctx.device_context(), callback_id, 32);
+    sensor_kernel<<<1, wavefront_size()>>>(ctx.device_context(), callback_id, 32);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     size_t executed = ctx.progress(0);
@@ -206,7 +210,7 @@ TEST(KiwiInvokeConcurrentTest, MultiEndpoint) {
     };
     uint8_t callback_id = ctx.register_callback<uint32_t>(func);
 
-    multi_endpoint_kernel<<<1, 64>>>(ctx.device_context(), callback_id, num_endpoints, 8);
+    multi_endpoint_kernel<<<1, wavefront_size()>>>(ctx.device_context(), callback_id, num_endpoints, 8);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     // Process all endpoints
@@ -240,7 +244,7 @@ TEST(KiwiInvokeConcurrentTest, ErrorReporting) {
         };
     uint8_t callback_id = ctx.register_callback<uint32_t, uint32_t, uint64_t>(func);
 
-    error_kernel<<<1, 64>>>(ctx.device_context(), callback_id, 8);
+    error_kernel<<<1, wavefront_size()>>>(ctx.device_context(), callback_id, 8);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     size_t executed = ctx.progress(0);
@@ -266,7 +270,7 @@ TEST(KiwiInvokeConcurrentTest, ComplexData) {
         };
     uint8_t callback_id = ctx.register_callback<LargePayload>(func);
 
-    complex_kernel<<<1, 64>>>(ctx.device_context(), callback_id, 4);
+    complex_kernel<<<1, wavefront_size()>>>(ctx.device_context(), callback_id, 4);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     size_t executed = ctx.progress(0);
@@ -282,35 +286,37 @@ TEST(KiwiInvokeConcurrentTest, ComplexData) {
     }
 }
 
-TEST(KiwiInvokeConcurrentTest, ProgressSkipsMessageWithLateChunk) {
+template <size_t Bytes>
+static void check_late_line() {
+    using Payload = PartialMessagePayload<Bytes>;
+    SCOPED_TRACE(Bytes);
     constexpr size_t endpoint_id = 0;
-    kiwi::invoke::Context ctx(1, 4);
+    kiwi::invoke::Context ctx(1, kiwi::queue::kMaxMessageLines);
 
-    PartialMessagePayload sent{};
+    Payload sent{};
     for (size_t i = 0; i < sizeof(sent.bytes); ++i) {
         sent.bytes[i] = static_cast<uint8_t>(i * 7 + 3);
     }
-    static_assert(kiwi::queue::message_lines(sizeof(sent)) == 2);
 
-    PartialMessagePayload received{};
+    Payload received{};
     int callback_count = 0;
-    std::function<void(PartialMessagePayload)> callback =
-        [&](PartialMessagePayload payload) {
+    std::function<void(Payload)> callback =
+        [&](Payload payload) {
             received = payload;
             ++callback_count;
         };
     const uint8_t callback_id =
-        ctx.register_callback<PartialMessagePayload>(callback);
+        ctx.register_callback<Payload>(callback);
 
     auto* queue = ctx.raw_queue(endpoint_id);
     auto poll_state = queue->host_poll_state();
     EXPECT_FALSE(poll_state.ready());
 
     const auto handle = queue->device_handle();
-    publish_message_lines<<<1, 64>>>(handle, callback_id, sent, false);
+    publish_message_lines<<<1, wavefront_size()>>>(handle, callback_id, sent, false);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
-    // Chunk 0 is visible, the second line is not: progress() returns 0
+    // Chunk 0 is visible while the last line is pending. Progress returns 0
     // without consuming the message or running the callback.
     ASSERT_TRUE(poll_state.ready());
     EXPECT_EQ(ctx.progress(endpoint_id), 0u);
@@ -318,7 +324,7 @@ TEST(KiwiInvokeConcurrentTest, ProgressSkipsMessageWithLateChunk) {
     poll_state.refresh();
     EXPECT_TRUE(poll_state.ready());
 
-    publish_message_lines<<<1, 64>>>(handle, callback_id, sent, true);
+    publish_message_lines<<<1, wavefront_size()>>>(handle, callback_id, sent, true);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     EXPECT_EQ(ctx.progress(endpoint_id), 1u);
@@ -329,6 +335,11 @@ TEST(KiwiInvokeConcurrentTest, ProgressSkipsMessageWithLateChunk) {
     for (size_t i = 0; i < sizeof(sent.bytes); ++i) {
         EXPECT_EQ(received.bytes[i], sent.bytes[i]) << "byte " << i;
     }
+}
+
+TEST(KiwiInvokeConcurrentTest, ProgressSkipsMessageWithLateChunk) {
+    check_late_line<64>();
+    check_late_line<257>();  // the late line is written by the second group on wave32
 }
 
 // Test: Multiple callbacks interleaved
@@ -354,7 +365,7 @@ TEST(KiwiInvokeConcurrentTest, MultipleCallbacks) {
     uint8_t cb2 = ctx.register_callback<uint32_t>(func2);
     uint8_t cb3 = ctx.register_callback<uint32_t, float>(func3);
 
-    multi_callback_kernel<<<1, 64>>>(ctx.device_context(), cb1, cb2, cb3);
+    multi_callback_kernel<<<1, wavefront_size()>>>(ctx.device_context(), cb1, cb2, cb3);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     size_t executed = ctx.progress(0);
@@ -373,7 +384,7 @@ TEST(KiwiInvokeConcurrentTest, BoundedProgress) {
     uint8_t callback_id = ctx.register_callback(func);
 
     // Send 10 signals from a single kernel (DeviceHandle state persists within launch)
-    repeat_signal_kernel<<<1, 64>>>(ctx.device_context(), callback_id, 10);
+    repeat_signal_kernel<<<1, wavefront_size()>>>(ctx.device_context(), callback_id, 10);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     // Process 3 callbacks
@@ -403,7 +414,7 @@ TEST(KiwiInvokeConcurrentTest, HighThroughput) {
     uint8_t callback_id = ctx.register_callback(func);
 
     // Send many signals from a single kernel (DeviceHandle state persists within launch)
-    repeat_signal_kernel<<<1, 64>>>(ctx.device_context(), callback_id, 100);
+    repeat_signal_kernel<<<1, wavefront_size()>>>(ctx.device_context(), callback_id, 100);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     // Process all

@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+using kiwi::queue::wavefront_size;
+
 namespace {
 
 /// N-word argument; w[k] = i * 1000 + k.
@@ -48,14 +50,14 @@ struct Odd {
 
 // Kinds: 0 no arguments, 1 Odd (13 B), 2 Blob<21> (168 B, the KIWI-EP
 // multicast descriptor), 3 the same through invoke_shared(), 4 Blob<64>
-// (512 B) through invoke_shared().
-constexpr int kKinds = 5;
+// (512 B) through invoke_shared(), 5 the same through invoke().
+constexpr int kKinds = 6;
 
 __host__ __device__ inline int kind_of(uint64_t i) { return (i * 3 + i / kKinds) % kKinds; }
 
 template <int N, typename H>
 __device__ void send_shared(H& h, uint8_t cb, uint64_t* stage, uint64_t i) {
-    for (int k = __lane_id(); k < N; k += 64) stage[k] = i * 1000 + k;
+    for (int k = __lane_id(); k < N; k += warpSize) stage[k] = i * 1000 + k;
     __syncthreads();
     while (!h.invoke_shared(cb, stage, sizeof(Blob<N>))) {}
     __syncthreads();  // the next message reuses the stage
@@ -74,7 +76,8 @@ __global__ void sender(DevCtx* ctx, const uint8_t* ids, uint64_t first, int msgs
             case 1: while (!h.invoke(cb, Odd{static_cast<uint8_t>(i), static_cast<uint32_t>(i), i})) {} break;
             case 2: while (!h.invoke(cb, make_blob<21>(i))) {} break;
             case 3: send_shared<21>(h, cb, stage, i); break;
-            default: send_shared<64>(h, cb, stage, i); break;
+            case 4: send_shared<64>(h, cb, stage, i); break;
+            default: while (!h.invoke(cb, make_blob<64>(i))) {} break;
         }
     }
     ctx->save_device_handle(blockIdx.x, h);
@@ -119,6 +122,7 @@ void run_stream() {
     ids[2] = ctx.template register_callback<Blob<21>>(blob_checker<21>(r, 2));
     ids[3] = ctx.template register_callback<Blob<21>>(blob_checker<21>(r, 3));
     ids[4] = ctx.template register_callback<Blob<64>>(blob_checker<64>(r, 4));
+    ids[5] = ctx.template register_callback<Blob<64>>(blob_checker<64>(r, 5));
     uint8_t* d_ids;
     ASSERT_EQ(hipMalloc(&d_ids, sizeof(ids)), hipSuccess);
     ASSERT_EQ(hipMemcpy(d_ids, ids, sizeof(ids), hipMemcpyHostToDevice), hipSuccess);
@@ -127,7 +131,7 @@ void run_stream() {
 
     for (int launch = 0; launch < 10; ++launch) {
         const uint64_t target = static_cast<uint64_t>(launch + 1) * kMsgs;
-        sender<<<kEndpoints, 64>>>(ctx.device_context(), d_ids, target - kMsgs, kMsgs);
+        sender<<<kEndpoints, wavefront_size()>>>(ctx.device_context(), d_ids, target - kMsgs, kMsgs);
         ASSERT_EQ(hipGetLastError(), hipSuccess);
         auto last = std::chrono::steady_clock::now();
         for (size_t done = 0; done < kEndpoints;) {
@@ -156,11 +160,11 @@ void run_stream() {
 
 /// Whether lane `lane` invokes in call `call` of wave `wave`: every lane, a
 /// third of them, one lane, the odd lanes, or none.
-__host__ __device__ inline bool lane_active(uint32_t wave, uint32_t call, uint32_t lane) {
+__host__ __device__ inline bool lane_active(uint32_t wave, uint32_t call, uint32_t lane, uint32_t lanes) {
     switch (call % 5) {
         case 0: return true;
         case 1: return (call / 5 + lane + wave) % 3 == 0;
-        case 2: return lane == (call * 7 + wave) % 64;
+        case 2: return lane == (call * 7 + wave) % lanes;
         case 3: return (lane & 1) != 0;
         default: return false;
     }
@@ -183,12 +187,12 @@ __global__ void lane_masked_sender(DevCtx* ctx, const uint8_t* ids, uint32_t fir
     auto h = ctx->get_device_handle();
     for (uint32_t s = first; s < first + steps; ++s) {
         const uint64_t key = lane_key(wave, s, lane);
-        while (!h.invoke_lane_masked(ids[lane % 3], lane_active(wave, 3 * s, lane), key,
+        while (!h.invoke_lane_masked(ids[lane % 3], lane_active(wave, 3 * s, lane, warpSize), key,
                                      make_blob<5>(key))) {}
-        while (!h.invoke_lane_masked(ids[3], lane_active(wave, 3 * s + 1, lane),
+        while (!h.invoke_lane_masked(ids[3], lane_active(wave, 3 * s + 1, lane, warpSize),
                                      Odd{static_cast<uint8_t>(key), static_cast<uint32_t>(key),
                                          key})) {}
-        while (!h.invoke_lane_masked(ids[4], lane_active(wave, 3 * s + 2, lane))) {}
+        while (!h.invoke_lane_masked(ids[4], lane_active(wave, 3 * s + 2, lane, warpSize))) {}
     }
     ctx->save_device_handle(wave, h);
 }
@@ -206,6 +210,7 @@ struct LaneLog {
 /// arguments.
 template <typename Q>
 void run_lane_masked() {
+    const uint32_t lanes = wavefront_size();
     constexpr uint32_t kEndpoints = 4;
     constexpr int kSteps = 60, kLaunches = 3;
     kiwi::invoke::Context<Q> ctx(kEndpoints, 256);
@@ -236,8 +241,8 @@ void run_lane_masked() {
     for (uint32_t e = 0; e < kEndpoints; ++e) {
         for (uint32_t s = 0; s < kSteps * kLaunches; ++s) {
             for (uint32_t c = 0; c < 3; ++c) {
-                for (uint32_t lane = 0; lane < 64; ++lane) {
-                    if (!lane_active(e, 3 * s + c, lane)) continue;
+                for (uint32_t lane = 0; lane < lanes; ++lane) {
+                    if (!lane_active(e, 3 * s + c, lane, lanes)) continue;
                     const uint64_t key = lane_key(e, s, lane);
                     want[e].emplace_back(c == 0 ? lane % 3 : c + 2, c == 2 ? 0 : key);
                 }
@@ -253,12 +258,12 @@ void run_lane_masked() {
             size_t n = 0;
             for (uint32_t s = 0; s < first + kSteps; ++s) {
                 for (uint32_t c = 0; c < 3; ++c) {
-                    for (uint32_t lane = 0; lane < 64; ++lane) n += lane_active(e, 3 * s + c, lane);
+                    for (uint32_t lane = 0; lane < lanes; ++lane) n += lane_active(e, 3 * s + c, lane, lanes);
                 }
             }
             target[e] = n;
         }
-        lane_masked_sender<<<kEndpoints, 64>>>(ctx.device_context(), d_ids, first, kSteps);
+        lane_masked_sender<<<kEndpoints, lanes>>>(ctx.device_context(), d_ids, first, kSteps);
         ASSERT_EQ(hipGetLastError(), hipSuccess);
         auto last = std::chrono::steady_clock::now();
         for (uint32_t done = 0; done < kEndpoints;) {
@@ -316,7 +321,7 @@ TYPED_TEST(InvokeChunkQueue, LengthMismatchIsRejected) {
     int calls = 0;
     const uint8_t cb = ctx.template register_callback<Blob<3>>(
         std::function<void(Blob<3>)>([&calls](Blob<3>) { ++calls; }));
-    mislabeled_sender<<<1, 64>>>(ctx.device_context(), cb);
+    mislabeled_sender<<<1, wavefront_size()>>>(ctx.device_context(), cb);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     EXPECT_THROW(ctx.progress(0), std::runtime_error);
     EXPECT_EQ(calls, 0);
@@ -344,8 +349,8 @@ using MpscCtx = kiwi::invoke::DeviceContext<kiwi::queue::MPSCD2HQueue>;
 /// wave % endpoints, alternating invoke() and invoke_shared().
 __global__ void shared_endpoint_sender(MpscCtx* ctx, uint8_t cb, int endpoints, int msgs) {
     __shared__ uint64_t stage[4][8];
-    const uint32_t local = threadIdx.x / 64;
-    const uint32_t wave = blockIdx.x * (blockDim.x / 64) + local;
+    const uint32_t local = threadIdx.x / warpSize;
+    const uint32_t wave = blockIdx.x * (blockDim.x / warpSize) + local;
     auto h = ctx->get_device_handle(wave % endpoints);
     for (int i = 0; i < msgs; ++i) {
         const uint64_t key = (static_cast<uint64_t>(wave) << 32) | i;
@@ -383,7 +388,7 @@ TEST(InvokeMpsc, ManyWavesShareEachEndpoint) {
             errors += !ok;
             ++calls;
         }));
-    shared_endpoint_sender<<<kBlocks, 64 * kWavesPerBlock>>>(ctx.device_context(), cb, kEndpoints,
+    shared_endpoint_sender<<<kBlocks, wavefront_size() * kWavesPerBlock>>>(ctx.device_context(), cb, kEndpoints,
                                                              kMsgs);
     ASSERT_EQ(hipGetLastError(), hipSuccess);
     auto last = std::chrono::steady_clock::now();

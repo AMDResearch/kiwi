@@ -14,7 +14,7 @@ KIWI is described in the paper
 
 ## Supported hardware
 
-KIWI runs on AMD Instinct GPUs with ROCm. It has been tested on:
+The HIP/C++ queue and invocation core has been tested on these GPUs:
 
 | GPU | Architecture (`HIP_ARCHITECTURES`) |
 | --- | --- |
@@ -22,6 +22,7 @@ KIWI runs on AMD Instinct GPUs with ROCm. It has been tested on:
 | MI300X | `gfx942` |
 | MI308X | `gfx942` |
 | MI355X | `gfx950` |
+| Radeon PRO W7900 (native wave32, C++ core) | `gfx1100` |
 
 ## Performance
 
