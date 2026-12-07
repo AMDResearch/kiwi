@@ -336,7 +336,7 @@ template <typename A, bool kWall, bool kSpans>
 __global__ __launch_bounds__(kMaxBlockThreads) void push_cost_kernel(const typename A::Handle* handles, int waves,
                                  int waves_per_block, long warmup, long iters,
                                  bool burst, uint64_t* cycles, uint64_t* calibration) {
-    const int wave = blockIdx.x * waves_per_block + threadIdx.x / 64;
+    const int wave = blockIdx.x * waves_per_block + threadIdx.x / warpSize;
     if (wave >= waves) return;
     typename A::Handle h = handles[wave];
     A::globalize(h);
@@ -377,7 +377,7 @@ __global__ __launch_bounds__(kMaxBlockThreads) void loaded_latency_kernel(const 
                                       int waves_per_block, volatile uint64_t* ack,
                                       long probe_iters, uint64_t* latency_ticks, int* stop,
                                       long bg_max, uint64_t gap_cycles, long* counts) {
-    const int wave = blockIdx.x * waves_per_block + threadIdx.x / 64;
+    const int wave = blockIdx.x * waves_per_block + threadIdx.x / warpSize;
     if (wave >= waves) return;
     typename A::Handle h = handles[wave];
     A::globalize(h);
@@ -416,7 +416,7 @@ __global__ __launch_bounds__(kMaxBlockThreads) void loaded_latency_kernel(const 
 template <typename A, bool kSpans>
 __global__ __launch_bounds__(kMaxBlockThreads) void throughput_kernel(const typename A::Handle* handles, int waves,
                                   int waves_per_block, long msgs_per_wave) {
-    const int wave = blockIdx.x * waves_per_block + threadIdx.x / 64;
+    const int wave = blockIdx.x * waves_per_block + threadIdx.x / warpSize;
     if (wave >= waves) return;
     typename A::Handle h = handles[wave];
     A::globalize(h);  // same global_* codegen as a by-value kernel argument
@@ -555,7 +555,7 @@ private:
     std::atomic<bool> ok_{true};
 };
 
-/// Ack flag for the latency modes. "device": fine-grained GPU memory that the
+/// Ack flag for the latency modes. "device": CPU-writable GPU memory that the
 /// host writes over PCIe and the GPU polls locally. "host": coherent host
 /// memory, so every GPU poll is a PCIe read; the RTT is then quantized by the
 /// poll round trip (~1.3 us on MI300X), and which side of a poll the host's
@@ -566,13 +566,14 @@ volatile uint64_t* alloc_ack(const std::string& where) {
     if (where == "host")
         QB_HIP_CHECK(hipHostMalloc(&p, sizeof(uint64_t), hipHostMallocCoherent));
     else
-        QB_HIP_CHECK(hipExtMallocWithFlags(&p, sizeof(uint64_t), hipDeviceMallocFinegrained));
+        QB_HIP_CHECK(hipExtMallocWithFlags(&p, sizeof(uint64_t),
+                                           kiwi::queue::detail::device_poll_alloc_flags()));
     auto* ack = static_cast<volatile uint64_t*>(p);
     *ack = 0;
     return ack;
 }
 
-/// Publish the ack. A CPU store to fine-grained VRAM goes through the
+/// Publish the ack. A CPU store to mapped VRAM goes through the
 /// write-combining buffer and can sit there for ~1 ms unless flushed.
 inline void write_ack(volatile uint64_t* ack, uint64_t value) {
     std::atomic_thread_fence(std::memory_order_release);
@@ -622,7 +623,7 @@ int run_latency(const Options& o) {
 
     hipStream_t stream;
     QB_HIP_CHECK(hipStreamCreate(&stream));
-    latency_kernel<A><<<1, 64, 0, stream>>>(handle, ack, total, d_ticks);
+    latency_kernel<A><<<1, kiwi::queue::wavefront_size(), 0, stream>>>(handle, ack, total, d_ticks);
     QB_HIP_CHECK(hipGetLastError());
 
     bool ok = true;
@@ -688,7 +689,7 @@ int run_push_cost(const Options& o) {
                                            : push_cost_kernel<A, false, true>)
                                     : (wall ? push_cost_kernel<A, true, false>
                                            : push_cost_kernel<A, false, false>);
-    if (!grid_fits(kernel, blocks, 64 * o.waves_per_block, "push_cost_kernel")) return 2;
+    if (!grid_fits(kernel, blocks, kiwi::queue::wavefront_size() * o.waves_per_block, "push_cost_kernel")) return 2;
     A adapter(num_queues, o.capacity);
     print_header(o, A::kName, num_queues, A::kDescriptorBytes, A::notes());
     auto* handles = upload_handles(adapter, o.waves, num_queues);
@@ -704,7 +705,7 @@ int run_push_cost(const Options& o) {
     ConsumerPool<A> pool(adapter, validator, o, num_queues, total);
     uint64_t* d_spans = alloc_wave_spans(o.check_overlap, o.waves);
     pool.start();
-    kernel<<<blocks, 64 * o.waves_per_block>>>(handles, o.waves, o.waves_per_block, o.warmup,
+    kernel<<<blocks, kiwi::queue::wavefront_size() * o.waves_per_block>>>(handles, o.waves, o.waves_per_block, o.warmup,
                                                o.iters, o.burst, d_cycles, d_calibration);
     QB_HIP_CHECK(hipGetLastError());
     pool.join();
@@ -772,7 +773,7 @@ int run_throughput(const Options& o) {
     if (num_queues < 0) return 2;
     const int blocks = (o.waves + o.waves_per_block - 1) / o.waves_per_block;
     auto* kernel = o.check_overlap ? throughput_kernel<A, true> : throughput_kernel<A, false>;
-    if (!grid_fits(kernel, blocks, 64 * o.waves_per_block, "throughput_kernel")) return 2;
+    if (!grid_fits(kernel, blocks, kiwi::queue::wavefront_size() * o.waves_per_block, "throughput_kernel")) return 2;
     A adapter(num_queues, o.capacity);
     print_header(o, A::kName, num_queues, A::kDescriptorBytes, A::notes());
     auto* handles = upload_handles(adapter, o.waves, num_queues);
@@ -786,7 +787,7 @@ int run_throughput(const Options& o) {
     pool.start();
     const auto t0 = std::chrono::steady_clock::now();
     QB_HIP_CHECK(hipEventRecord(ev0));
-    kernel<<<blocks, 64 * o.waves_per_block>>>(handles, o.waves, o.waves_per_block, o.iters);
+    kernel<<<blocks, kiwi::queue::wavefront_size() * o.waves_per_block>>>(handles, o.waves, o.waves_per_block, o.iters);
     QB_HIP_CHECK(hipGetLastError());
     QB_HIP_CHECK(hipEventRecord(ev1));
     pool.join();
@@ -854,7 +855,7 @@ int run_loaded_latency(const Options& o) {
         return 2;
     }
     const int blocks = (total_waves + o.waves_per_block - 1) / o.waves_per_block;
-    if (!grid_fits(loaded_latency_kernel<A>, blocks, 64 * o.waves_per_block,
+    if (!grid_fits(loaded_latency_kernel<A>, blocks, kiwi::queue::wavefront_size() * o.waves_per_block,
                    "loaded_latency_kernel"))
         return 2;
     A adapter(num_queues, o.capacity);
@@ -913,7 +914,7 @@ int run_loaded_latency(const Options& o) {
         o.bg_rate > 0 ? static_cast<uint64_t>(o.waves * (clock_khz * 1e3) / (o.bg_rate * 1e6))
                       : 0;
     go.store(true, std::memory_order_release);
-    loaded_latency_kernel<A><<<blocks, 64 * o.waves_per_block>>>(
+    loaded_latency_kernel<A><<<blocks, kiwi::queue::wavefront_size() * o.waves_per_block>>>(
         handles, total_waves, o.waves_per_block, ack, probe_iters, d_ticks, d_stop, o.bg_max,
         gap_cycles, d_counts);
     QB_HIP_CHECK(hipGetLastError());
@@ -974,7 +975,7 @@ int run_floor(const Options& o) {
     auto* host_uc = kiwi::queue::detail::host_malloc_uc<uint64_t>(bytes / sizeof(uint64_t));
     uint64_t* d_cycles = nullptr;
     QB_HIP_CHECK(hipMalloc(&d_cycles, kFloorVariants * o.iters * sizeof(uint64_t)));
-    floor_kernel<<<1, 64>>>(dev, host_coherent, host_uc, o.iters, d_cycles);
+    floor_kernel<<<1, kiwi::queue::wavefront_size()>>>(dev, host_coherent, host_uc, o.iters, d_cycles);
     QB_HIP_CHECK(hipGetLastError());
     QB_HIP_CHECK(hipDeviceSynchronize());
     std::vector<uint64_t> cycles(kFloorVariants * o.iters);
@@ -1060,7 +1061,7 @@ int main(int argc, char** argv) {
                    "loaded-latency: max messages per background wave")
         ->check(CLI::PositiveNumber);
     app.add_option("--ack-mem", o.ack_mem,
-                   "latency modes: ack flag in 'device' (fine-grained VRAM, polled locally) "
+                   "latency modes: ack flag in 'device' (VRAM, polled locally) "
                    "or 'host' memory (each poll is a PCIe read)")
         ->check(CLI::IsMember({"device", "host"}));
     app.add_option("--bg-rate", o.bg_rate,

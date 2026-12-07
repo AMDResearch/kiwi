@@ -30,6 +30,7 @@
 #include <gtest/gtest.h>
 #include <kiwi/queue/detail/host_memory.hpp>
 #include <kiwi/queue/error.hpp>
+#include <kiwi/queue/wavefront.hip.hpp>
 #include <hip/hip_runtime.h>
 #include <thread>
 #include <cstring>
@@ -209,8 +210,8 @@ static TestResult run_coalesced_test(int num_active_threads) {
                             NUM_GENERATIONS);
     });
 
-    // Launch one full wavefront (64 threads); only num_active_threads participate.
-    wavefront_coalesced_write<<<1, 64>>>(
+    // Launch one native wave. Only num_active_threads participate.
+    wavefront_coalesced_write<<<1, kiwi::queue::wavefront_size()>>>(
         slots, ack, num_active_threads, NUM_GENERATIONS);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
@@ -339,6 +340,7 @@ TEST_F(WavefrontAtomicity, CoalescedWrite_32x8_256B) {
 
 // 64 threads x 8 bytes = 512 bytes -- full wavefront
 TEST_F(WavefrontAtomicity, CoalescedWrite_64x8_512B) {
+    if (kiwi::queue::wavefront_size() < 64) GTEST_SKIP() << "requires 64 lanes in one wave";
     printf("\n--- Coalesced wavefront write: 64 threads x 8B = 512 bytes ---\n");
     auto r = run_coalesced_test(64);
     print_result("Coalesced 64x8B", 512, r);

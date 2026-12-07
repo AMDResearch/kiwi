@@ -79,7 +79,7 @@ struct HipLatencyLauncher {
 
     template<typename PayloadT>
     void launch(const kiwi_bench::LatencyLaunch& l) {
-        ping_pong_latency_handle_kernel<PayloadT><<<1, 64, 0, l.stream>>>(
+        ping_pong_latency_handle_kernel<PayloadT><<<1, kiwi::queue::wavefront_size(), 0, l.stream>>>(
             l.ctx, l.ping_cb, l.ack_flag, l.num_iterations, l.latencies,
             l.warmup_iterations, l.latency_stats);
     }

@@ -864,11 +864,11 @@ static InvokeRunResult run_invoke_batch(const BenchmarkArgs& args,
   auto t0 = std::chrono::steady_clock::now();
   try {
     if (args.myRank == 0) {
-      hipLaunchKernelGGL(invoke_ping_kernel, dim3(1), dim3(64), 0, stream,
+      hipLaunchKernelGGL(invoke_ping_kernel, dim3(1), dim3(kiwi::queue::wavefront_size()), 0, stream,
                          ctx.device_context(), cb, b.mySignal, b.latencies,
                          iterations);
     } else {
-      hipLaunchKernelGGL(invoke_pong_kernel, dim3(1), dim3(64), 0, stream,
+      hipLaunchKernelGGL(invoke_pong_kernel, dim3(1), dim3(kiwi::queue::wavefront_size()), 0, stream,
                          ctx.device_context(), cb, b.mySignal, iterations);
     }
     CHECK_HIP(hipGetLastError());

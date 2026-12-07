@@ -3,7 +3,7 @@
 
 /**
  * @file isa_push_paths.hip.cpp
- * @brief Push kernels whose gfx942 ISA check_push_isa.cmake inspects
+ * @brief Push kernels whose device ISA check_push_isa.cmake inspects
  *
  * Compiled with --cuda-device-only -S only; never run. For each
  * device-to-host queue, one extern "C" kernel per push path, plus an invoke
@@ -47,7 +47,8 @@ __device__ void push_reg(Handle& h, uint64_t x) {
 template <typename Handle>
 __device__ void push_shared(Handle& h, uint64_t x, size_t bytes) {
     __shared__ uint64_t row[64];
-    row[__lane_id()] = x + __lane_id();
+    for (unsigned k = __lane_id(); k < 64; k += warpSize) row[k] = x + k;
+    __syncthreads();
     while (!h.push_shared(row, bytes, 7)) {}
 }
 
@@ -59,7 +60,8 @@ __device__ void invoke_from_context(kiwi::invoke::DeviceContext<Queue>* ctx, uin
     while (!h.invoke(0)) {}
     while (!h.invoke(1, static_cast<uint8_t>(x), static_cast<uint32_t>(x), x)) {}  // 13 B
     while (!h.invoke(1, Msg<168>{})) {}  // the KIWI-EP multicast descriptor size
-    row[__lane_id()] = x;
+    for (unsigned k = __lane_id(); k < 64; k += warpSize) row[k] = x;
+    __syncthreads();
     while (!h.invoke_shared(2, row, bytes)) {}
 }
 
@@ -92,7 +94,7 @@ __global__ void spsc_push_global(Spsc h, const uint64_t* p, size_t n) {
     while (!h.push_global(p, n, 7)) {}
 }
 __global__ void spsc_push_lanes(Spsc h, uint64_t x, uint32_t bytes) {
-    while (!h.push_lanes(x + __lane_id(), bytes, 7)) {}
+    while (!h.push_lanes(x + __lane_id(), x + __lane_id() + warpSize, bytes, 7)) {}
 }
 __global__ void spsc_invoke_context(kiwi::invoke::DeviceContext<SPSCD2HQueue>* ctx, uint64_t x,
                                     size_t bytes) {
@@ -113,7 +115,7 @@ __global__ void mpsc_push_global(Mpsc h, const uint64_t* p, size_t n) {
     while (!h.push_global(p, n, 7)) {}
 }
 __global__ void mpsc_push_lanes(Mpsc h, uint64_t x, uint32_t bytes) {
-    while (!h.push_lanes(x + __lane_id(), bytes, 7)) {}
+    while (!h.push_lanes(x + __lane_id(), x + __lane_id() + warpSize, bytes, 7)) {}
 }
 __global__ void mpsc_push_lane_masked(Mpsc h, uint64_t x) { push_lane_masked(h, x); }
 

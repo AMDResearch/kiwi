@@ -115,8 +115,8 @@ public:
                     size_t sb = (ci & (cap - 1)) << 3;
                     seq = slots[sb + 7];               // 8-byte PCIe read
                 }
-                ci = __shfl(ci, 0, 64);
-                seq = __shfl(seq, 0, 64);
+                ci = __shfl(ci, 0);
+                seq = __shfl(seq, 0);
                 consumer_index_estimate = ci;
 
                 if (seq != ci + 1) {
@@ -128,7 +128,7 @@ public:
                 if (lid == 0) {
                     pp = *producer_progress;           // PCIe read
                 }
-                pp = __shfl(pp, 0, 64);
+                pp = __shfl(pp, 0);
                 producer_progress_cached = pp;
             }
 
@@ -138,7 +138,7 @@ public:
                 claimed_pos = atomicAdd(
                     reinterpret_cast<unsigned long long*>(consumer_index), 1ULL);
             }
-            claimed_pos = __shfl(claimed_pos, 0, 64);
+            claimed_pos = __shfl(claimed_pos, 0);
             consumer_index_estimate = claimed_pos + 1;
 
             // Spin on lane 7 until data is ready (8-byte PCIe reads with s_sleep)
@@ -158,7 +158,7 @@ public:
             // Gather payload from lanes 0-6 via __shfl
             uint8_t* dst = static_cast<uint8_t*>(buf);
             for (int lane = 0; lane < 7; ++lane) {
-                uint64_t val = __shfl(my_val, lane, 64);
+                uint64_t val = __shfl(my_val, lane);
                 __builtin_memcpy(dst + lane * 8, &val, 8);
             }
 

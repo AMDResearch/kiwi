@@ -43,7 +43,7 @@ static void pin_thread_to_core(int core_id) {
 }
 
 // GPU consumer kernel: each block pops msgs_per_block messages.
-// Launch with <<<num_blocks, 64>>>.
+// Launch one full wavefront per block.
 __global__ void mpmc_h2d_consumer_kernel(MPMCH2DQueue::DeviceHandle queue,
                                           int msgs_per_block,
                                           int* block_pop_counts) {
@@ -113,7 +113,7 @@ void benchmark_throughput(const ExperimentParams& params) {
     // Launch GPU consumer FIRST (it polls for data)
     auto t_start = std::chrono::high_resolution_clock::now();
 
-    mpmc_h2d_consumer_kernel<<<params.num_gpu_blocks, 64>>>(
+    mpmc_h2d_consumer_kernel<<<params.num_gpu_blocks, wavefront_size()>>>(
         queue->device_handle(), msgs_per_block, block_pop_counts_dev);
 
     // Launch CPU producer threads

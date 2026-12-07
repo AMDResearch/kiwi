@@ -8,10 +8,12 @@
 #include <iostream>
 #include <iomanip>
 
+using kiwi::queue::wavefront_size;
+
 using DeviceContext = kiwi::invoke::DeviceContext<>;
 
 // Simple kernel to test single uint32_t argument
-// Full wavefront: all 64 threads participate in invoke
+// The whole wave participates in invoke.
 __global__ void test_uint32_kernel(
     DeviceContext* ctx,
     uint8_t callback_id,
@@ -28,7 +30,7 @@ __global__ void test_uint32_kernel(
 }
 
 // Test with two arguments
-// Full wavefront: all 64 threads participate in invoke
+// The whole wave participates in invoke.
 __global__ void test_two_args_kernel(
     DeviceContext* ctx,
     uint8_t callback_id,
@@ -62,7 +64,7 @@ TEST(KiwiInvokeDebugTest, SingleUint32) {
     uint32_t test_value = 42;
     std::cout << "Launching kernel with value=" << test_value << std::endl;
 
-    test_uint32_kernel<<<1, 64>>>(ctx.device_context(), callback_id, test_value);
+    test_uint32_kernel<<<1, wavefront_size()>>>(ctx.device_context(), callback_id, test_value);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     std::cout << "Calling progress()..." << std::endl;
@@ -96,7 +98,7 @@ TEST(KiwiInvokeDebugTest, TwoArguments) {
     float test_value = 3.14f;
     std::cout << "Launching kernel with id=" << test_id << ", value=" << test_value << std::endl;
 
-    test_two_args_kernel<<<1, 64>>>(ctx.device_context(), callback_id, test_id, test_value);
+    test_two_args_kernel<<<1, wavefront_size()>>>(ctx.device_context(), callback_id, test_id, test_value);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     std::cout << "Calling progress()..." << std::endl;

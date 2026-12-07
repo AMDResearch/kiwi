@@ -54,7 +54,7 @@ public:
         }
 
         // Invoke a callback whose argument bytes already live in SHARED memory.
-        // Wave-collective: all 64 lanes call with identical arguments. The
+        // Wave-collective: all native lanes call with identical arguments. The
         // message is identical to invoke()'s. `lds_args` must be 8-byte
         // aligned, readable for round_up(arg_bytes, 8) bytes, and published
         // by the caller (LDS barrier) beforehand.

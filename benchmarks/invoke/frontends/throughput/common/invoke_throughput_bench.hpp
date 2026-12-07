@@ -16,7 +16,7 @@
 //     // Before the timed region (e.g. a scratch check).
 //     void prepare();
 //     // Launch the producer kernel asynchronously on the null stream:
-//     // l.launch_blocks blocks of 64 * l.waves_per_block threads.
+//     // l.launch_blocks blocks of l.waves_per_block native waves.
 //     void launch(const ThroughputLaunch& l);
 //   };
 

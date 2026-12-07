@@ -25,6 +25,8 @@
 
 namespace qb {
 
+using kiwi::queue::wavefront_size;
+
 /// Largest workgroup the harness launches (--waves-per-block <= 4). Every
 /// kernel is bounded to it: without a bound the compiler assumes 1024-thread
 /// workgroups, and a stack array it promotes to LDS is then reserved for 1024
@@ -140,7 +142,7 @@ template <typename A, bool kWall, bool kSpans>
 __global__ __launch_bounds__(kMaxBlockThreads) void push_cost_kernel(const typename A::Handle* handles, int waves,
                                  int waves_per_block, long warmup, long iters,
                                  bool burst, uint64_t* cycles, uint64_t* calibration) {
-    const int wave = blockIdx.x * waves_per_block + threadIdx.x / 64;
+    const int wave = blockIdx.x * waves_per_block + threadIdx.x / warpSize;
     if (wave >= waves) return;
     typename A::Handle h = handles[wave];
     A::globalize(h);
@@ -176,7 +178,7 @@ __global__ __launch_bounds__(kMaxBlockThreads) void push_cost_kernel(const typen
 template <typename A, bool kSpans>
 __global__ __launch_bounds__(kMaxBlockThreads) void throughput_kernel(const typename A::Handle* handles, int waves,
                                   int waves_per_block, long msgs_per_wave) {
-    const int wave = blockIdx.x * waves_per_block + threadIdx.x / 64;
+    const int wave = blockIdx.x * waves_per_block + threadIdx.x / warpSize;
     if (wave >= waves) return;
     typename A::Handle h = handles[wave];
     A::globalize(h);  // same global_* codegen as a by-value kernel argument
@@ -205,26 +207,25 @@ struct HipLauncher {
     }
 
     bool fits(const Options& o, int blocks) {
-        const int threads = 64 * o.waves_per_block;
+        const int threads = wavefront_size() * o.waves_per_block;
         if (o.mode == "push-cost")
             return grid_fits(push_cost_for(o.timer == "wall", o.check_overlap), blocks, threads,
                              "push_cost_kernel");
         return grid_fits(throughput_for(o.check_overlap), blocks, threads, "throughput_kernel");
     }
     void latency(const LatencyLaunch<A>& l) {
-        latency_kernel<A><<<1, 64, 0, l.stream>>>(l.handle, l.ack, l.iters, l.latency_ticks);
+        latency_kernel<A><<<1, wavefront_size(), 0, l.stream>>>(l.handle, l.ack, l.iters, l.latency_ticks);
     }
     void push_cost(const PushCostLaunch<A>& l) {
         bind_spans(l.spans);
         auto* kernel = push_cost_for(l.wall, l.spans);
-        kernel<<<l.blocks, 64 * l.waves_per_block>>>(l.handles, l.waves, l.waves_per_block,
-                                                     l.warmup, l.iters, l.burst, l.cycles,
-                                                     l.calibration);
+        kernel<<<l.blocks, wavefront_size() * l.waves_per_block>>>(
+            l.handles, l.waves, l.waves_per_block, l.warmup, l.iters, l.burst, l.cycles, l.calibration);
     }
     void throughput(const ThroughputLaunch<A>& l) {
         bind_spans(l.spans);
         auto* kernel = throughput_for(l.spans);
-        kernel<<<l.blocks, 64 * l.waves_per_block>>>(l.handles, l.waves, l.waves_per_block,
+        kernel<<<l.blocks, wavefront_size() * l.waves_per_block>>>(l.handles, l.waves, l.waves_per_block,
                                                      l.msgs_per_wave);
     }
 };
@@ -257,7 +258,7 @@ int main(int argc, char** argv) {
                    "x86 pause instructions after an empty polling round (throughput)")
         ->check(CLI::NonNegativeNumber);
     app.add_option("--ack-mem", o.ack_mem,
-                   "latency: ack flag in 'device' (fine-grained VRAM, polled locally) "
+                   "latency: ack flag in 'device' (VRAM, polled locally) "
                    "or 'host' memory (each poll is a PCIe read)")
         ->check(CLI::IsMember({"device", "host"}));
     app.add_option("--timer", o.timer,

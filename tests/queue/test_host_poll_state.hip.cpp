@@ -56,7 +56,7 @@ TEST(HostPollStateTest, ReadyAfterGpuPushAndRefreshAfterPop) {
 
     EXPECT_FALSE(state.ready());
 
-    push_one<<<1, 64>>>(queue.device_handle(), 42);
+    push_one<<<1, wavefront_size()>>>(queue.device_handle(), 42);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     EXPECT_TRUE(state.ready());
@@ -70,7 +70,7 @@ TEST(HostPollStateTest, RefreshTracksEachMessage) {
     SPSCD2HQueue queue(4);
     auto state = queue.host_poll_state();
 
-    push_two<<<1, 64>>>(queue.device_handle(), 100);
+    push_two<<<1, wavefront_size()>>>(queue.device_handle(), 100);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     EXPECT_TRUE(state.ready());
@@ -93,7 +93,7 @@ TEST(HostPollStateTest, TracksRingAndEpochWrap) {
 
     for (uint32_t cycle = 0; cycle < kEpochCycles; ++cycle) {
         const uint32_t first_value = cycle * 2;
-        push_two<<<1, 64>>>(queue.device_handle(), first_value);
+        push_two<<<1, wavefront_size()>>>(queue.device_handle(), first_value);
         KIWI_HIP_CHECK(hipDeviceSynchronize());
 
         EXPECT_TRUE(state.ready());

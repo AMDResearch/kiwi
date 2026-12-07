@@ -3,11 +3,12 @@
 
 /**
  * @file test_fg_devmem_latency.hip.cpp
- * @brief Measure CPU→GPU write visibility latency through fine-grained device memory
+ * @brief Measure CPU→GPU write visibility latency through the SPSC queue's VRAM mapping
  *        vs host coherent memory. Diagnostic for SPSCH2DQueue ping-pong latency.
  */
 
 #include <gtest/gtest.h>
+#include <kiwi/queue/detail/host_memory.hpp>
 #include <hip/hip_runtime.h>
 #include <xmmintrin.h>
 #include <atomic>
@@ -75,7 +76,7 @@ static void print_latency_stats(const std::vector<uint64_t>& raw_ticks, double t
               << ns_vals[n/2] / 1000.0 << " us\n\n";
 }
 
-// Test: CPU writes flag in fine-grained DEVICE memory, GPU polls it
+// The GPU polls the same VRAM mapping used for SPSC H2D device slots.
 TEST(FgDevmemLatency, DeviceMemPingPong) {
     int wallClkRate;
     HIP_CHECK(hipDeviceGetAttribute(&wallClkRate, hipDeviceAttributeWallClockRate, 0));
@@ -84,10 +85,11 @@ TEST(FgDevmemLatency, DeviceMemPingPong) {
     constexpr int ITERS = 1000;
 
     uint64_t* fg_flag = nullptr;
+    const auto flags = kiwi::queue::detail::device_poll_alloc_flags();
     hipError_t err = hipExtMallocWithFlags(
-        (void**)&fg_flag, sizeof(uint64_t), hipDeviceMallocFinegrained);
+        (void**)&fg_flag, sizeof(uint64_t), flags);
     if (err != hipSuccess) {
-        GTEST_SKIP() << "Fine-grained device memory not supported";
+        GTEST_SKIP() << "VRAM polling allocation unavailable: " << hipGetErrorString(err);
     }
 
     volatile uint64_t* ack;
@@ -106,7 +108,7 @@ TEST(FgDevmemLatency, DeviceMemPingPong) {
         uint64_t expected_ack = static_cast<uint64_t>(i + 1);
         while (*ack < expected_ack) {}
 
-        // Write flag value (CPU → fine-grained device memory)
+        // Write flag value (CPU → device memory)
         std::atomic_thread_fence(std::memory_order_seq_cst);
         *fg_flag = expected_ack;
         _mm_sfence();
@@ -118,7 +120,8 @@ TEST(FgDevmemLatency, DeviceMemPingPong) {
     HIP_CHECK(hipMemcpy(latencies.data(), d_latencies, ITERS * sizeof(uint64_t),
                         hipMemcpyDeviceToHost));
 
-    std::cout << "\n=== CPU → Fine-Grained Device Memory Write Visibility ===\n";
+    std::cout << "\n=== CPU → VRAM write visibility ("
+              << (flags == hipDeviceMallocUncached ? "uncached" : "fine-grained") << ") ===\n";
     print_latency_stats(latencies, ticks_to_ns, "Device mem poll latency");
 
     HIP_CHECK(hipFree(d_latencies));
@@ -175,7 +178,7 @@ int main(int argc, char** argv) {
 
     std::cout << "\n========================================\n";
     std::cout << "CPU→GPU WRITE VISIBILITY LATENCY TEST\n";
-    std::cout << "Comparing fine-grained device mem vs host coherent mem\n";
+    std::cout << "Comparing queue VRAM vs host coherent memory\n";
     std::cout << "========================================\n";
 
     return RUN_ALL_TESTS();

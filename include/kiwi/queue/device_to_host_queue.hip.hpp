@@ -15,7 +15,7 @@
  * already popped.
  *
  * Lane-masked pushes. push_lane_masked() lets each lane push its own
- * message, but it stays wavefront-collective like every push: all 64 lanes
+ * message, but it stays wavefront-collective like every push: all native lanes
  * call it from converged code, and a lane with nothing to send passes
  * active = false. The producer index is a register that every lane must keep
  * identical, and a call from a divergent branch or a lane subset would
@@ -51,10 +51,10 @@ public:
      *
      * The indices stay in registers during a kernel and are not written
      * back; take a new handle (or save it, as invoke does) for the next
-     * launch. Device operations are wavefront-collective: all 64 lanes call
-     * them, with identical arguments except push_lane_masked()'s per-lane
-     * arguments. Every push returns false if the ring is full (retry later);
-     * nothing is written then.
+     * launch. Device operations are wavefront-collective: all native lanes call
+     * them, with uniform arguments except the words of push_lanes() and the
+     * per-lane arguments of push_lane_masked(). A full ring makes the push
+     * return false without writing. Retry when the consumer has freed space.
      */
     struct DeviceHandle : detail::PushApi<DeviceHandle> {
         detail::global_ptr<detail::Chunk> chunks;          ///< ring, extended-scope host memory
@@ -63,20 +63,11 @@ public:
         uint64_t consumer_index_cached;                    ///< credit cache (register)
         uint32_t log2_capacity;                            ///< log2(capacity in lines)
 
-        /**
-         * @brief Push one message whose payload word i is lane i's `word`
-         *
-         * The core push; push_reg(), push_shared() and push_global() call it.
-         * Words of lanes at or past `bytes` are ignored. `bytes` is taken
-         * from lane 0; bytes > kMaxMessageBytes traps, and so does a message
-         * longer than the ring, which could never fit.
-         */
-        __device__ bool push_lanes(uint64_t word, uint32_t bytes, uint32_t metadata) {
-            detail::assert_full_wave();
-            bytes = __builtin_amdgcn_readfirstlane(bytes);
-            if (bytes > kMaxMessageBytes) {
-                __builtin_trap();
-            }
+    private:
+        friend struct detail::PushApi<DeviceHandle>;
+
+        __device__ bool push_collective(uint64_t first, uint64_t second, uint32_t bytes,
+                                        uint32_t metadata) {
             const uint64_t lines = message_lines(bytes);
             const uint64_t cap = uint64_t{1} << log2_capacity;
             // Credit check in 32 bits: lines in flight never exceed the
@@ -103,17 +94,18 @@ public:
             // path: a caller's while (!push) loop then has one exit test, and
             // its steady state runs straight through with one taken branch.
             if (__builtin_expect(ok, 1)) {
-                detail::write_message(chunks, log2_capacity, producer_index, word, bytes,
-                                      metadata, lines);
+                detail::write_message(chunks, log2_capacity, producer_index, first, second,
+                                      bytes, metadata, lines);
                 producer_index += lines;
             }
             return ok;
         }
 
+    public:
         /**
          * @brief Every active lane pushes its own `message`
          *
-         * Wavefront-collective: all 64 lanes call it, from converged code
+         * Wavefront-collective: all native lanes call it, from converged code
          * (debug builds trap otherwise), each with its own message, length,
          * metadata and `active` flag. A lane with `active` false pushes
          * nothing, and the values of its other arguments are ignored; its
@@ -134,8 +126,8 @@ public:
          * consumer publishes its position on every pop: the published index
          * then equals the producer index and the whole ring is free. A
          * longer call could never fit and traps in every build, like a
-         * message longer than the ring; 64 messages take up to
-         * 64 * kMaxMessageLines = 1024 lines.
+         * message longer than the ring. A full wave takes up to
+         * warpSize * kMaxMessageLines lines.
          */
         template<typename T>
         __device__ bool push_lane_masked(const T& message, uint32_t bytes, uint32_t metadata,

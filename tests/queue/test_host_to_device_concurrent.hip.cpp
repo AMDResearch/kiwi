@@ -6,7 +6,7 @@
  * @brief Concurrent CPU-GPU tests for SPSCH2DQueue
  *
  * Tests CPU push → GPU pop operations, queue full/empty conditions,
- * and in-order delivery using full-wavefront (64 threads) cooperative pop.
+ * and in-order delivery using full-wavefront cooperative pop.
  *
  * Key difference from test_concurrent.hip.cpp: the GPU kernel is launched
  * FIRST (polling for data), then CPU pushes. This is because the GPU is
@@ -25,7 +25,7 @@
 using namespace kiwi::queue;
 
 // Consumer kernel: full wavefront cooperative pop of N messages
-// Launch with <<<1, 64>>> (full wavefront).
+// Launch one full wavefront.
 // Stores received values in results array. Lane 0 writes results.
 __global__ void consumer_kernel(SPSCH2DQueue::DeviceHandle queue, int num_msgs,
                                  uint32_t* results, int* pop_count) {
@@ -89,7 +89,7 @@ TEST(HostToDeviceConcurrentTest, SingleMessage) {
     EXPECT_TRUE(queue->push(buf));
 
     // GPU pops it
-    try_pop_kernel<<<1, 64>>>(queue->device_handle(), results_dev, pop_count_dev, 1);
+    try_pop_kernel<<<1, wavefront_size()>>>(queue->device_handle(), results_dev, pop_count_dev, 1);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     // Verify
@@ -117,7 +117,7 @@ TEST(HostToDeviceConcurrentTest, InOrderDelivery) {
     KIWI_HIP_CHECK(hipMalloc(&pop_count_dev, sizeof(int)));
 
     // Launch consumer kernel first (it will poll for data)
-    consumer_kernel<<<1, 64>>>(queue->device_handle(), NUM_MSGS, results_dev, pop_count_dev);
+    consumer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), NUM_MSGS, results_dev, pop_count_dev);
 
     // CPU pushes messages (consumer is already running on GPU)
     uint8_t buf[56] = {};
@@ -174,7 +174,7 @@ TEST(HostToDeviceConcurrentTest, QueueFull) {
     KIWI_HIP_CHECK(hipMalloc(&results_dev, CAPACITY * sizeof(uint32_t)));
     KIWI_HIP_CHECK(hipMalloc(&pop_count_dev, sizeof(int)));
 
-    try_pop_kernel<<<1, 64>>>(queue->device_handle(), results_dev, pop_count_dev, CAPACITY + 10);
+    try_pop_kernel<<<1, wavefront_size()>>>(queue->device_handle(), results_dev, pop_count_dev, CAPACITY + 10);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     int pop_count = 0;
@@ -202,7 +202,7 @@ TEST(HostToDeviceConcurrentTest, QueueEmpty) {
     KIWI_HIP_CHECK(hipMalloc(&pop_count_dev, sizeof(int)));
 
     // Queue is empty, pop should fail
-    try_pop_kernel<<<1, 64>>>(queue->device_handle(), results_dev, pop_count_dev, 1);
+    try_pop_kernel<<<1, wavefront_size()>>>(queue->device_handle(), results_dev, pop_count_dev, 1);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     int pop_count = 0;
@@ -214,12 +214,12 @@ TEST(HostToDeviceConcurrentTest, QueueEmpty) {
 }
 
 // Test wrap-around with small queue
-TEST(HostToDeviceConcurrentTest, WrapAround) {
+static void check_wraparound(bool device_slots) {
     constexpr int CAPACITY = 8;
     constexpr int TOTAL_MSGS = 100;
     // Small notify_interval to prevent deadlock: GPU must notify CPU
     // frequently so CPU sees space to push more items.
-    auto queue = std::make_unique<SPSCH2DQueue>(CAPACITY, /*notify_interval=*/2);
+    auto queue = std::make_unique<SPSCH2DQueue>(CAPACITY, /*notify_interval=*/2, device_slots);
 
     uint32_t* results_dev;
     int* pop_count_dev;
@@ -227,7 +227,7 @@ TEST(HostToDeviceConcurrentTest, WrapAround) {
     KIWI_HIP_CHECK(hipMalloc(&pop_count_dev, sizeof(int)));
 
     // Launch consumer kernel first (polls for data)
-    consumer_kernel<<<1, 64>>>(queue->device_handle(), TOTAL_MSGS, results_dev, pop_count_dev);
+    consumer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), TOTAL_MSGS, results_dev, pop_count_dev);
 
     // CPU pushes messages (blocking retry on full)
     uint8_t buf[56] = {};
@@ -257,6 +257,10 @@ TEST(HostToDeviceConcurrentTest, WrapAround) {
     KIWI_HIP_CHECK(hipFree(results_dev));
 }
 
+TEST(HostToDeviceConcurrentTest, WrapAround) { check_wraparound(false); }
+
+TEST(HostToDeviceConcurrentTest, DeviceSlotsWrapAround) { check_wraparound(true); }
+
 // Test epoch increments correctly after wrapping
 TEST(HostToDeviceConcurrentTest, EpochIncrement) {
     constexpr int CAPACITY = 4;
@@ -275,7 +279,7 @@ TEST(HostToDeviceConcurrentTest, EpochIncrement) {
         EXPECT_TRUE(queue->push(buf));
     }
 
-    try_pop_kernel<<<1, 64>>>(queue->device_handle(), results_dev, pop_count_dev, CAPACITY);
+    try_pop_kernel<<<1, wavefront_size()>>>(queue->device_handle(), results_dev, pop_count_dev, CAPACITY);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     int pop_count = 0;
@@ -295,7 +299,7 @@ TEST(HostToDeviceConcurrentTest, EpochIncrement) {
         EXPECT_TRUE(queue->push(buf));
     }
 
-    try_pop_kernel<<<1, 64>>>(queue->device_handle(), results_dev, pop_count_dev, CAPACITY);
+    try_pop_kernel<<<1, wavefront_size()>>>(queue->device_handle(), results_dev, pop_count_dev, CAPACITY);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
     KIWI_HIP_CHECK(hipMemcpy(&pop_count, pop_count_dev, sizeof(int), hipMemcpyDeviceToHost));

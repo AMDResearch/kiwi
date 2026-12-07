@@ -8,9 +8,9 @@
  * Host->device communication queue using:
  * - 64-byte wave-slots (56-byte payload in lanes 0-6, dedicated epoch in lane 7)
  * - Runtime slot memory selection (device_slots constructor parameter):
- *     true:           fine-grained device VRAM, GPU reads locally, CPU writes via WC+mfence
+ *     true:           CPU-writable device VRAM, GPU reads locally, CPU writes via WC+mfence
  *     false (default): extended-scope host memory, GPU reads via PCIe, CPU writes locally
- * - Full-wavefront (64 threads) cooperative pop
+ * - Full-wavefront cooperative pop
  * - Epoch-based signaling (eliminates need to clear slots)
  * - Cached consumer progress on CPU (reduces host memory reads)
  * - Batched consumer notification from GPU to CPU
@@ -38,7 +38,7 @@ namespace kiwi::queue {
  * @brief Queue specialization for host->device communication
  *
  * Single-producer (CPU thread) single-consumer (GPU wavefront) queue.
- * Push is a host method. Pop requires a full 64-thread wavefront.
+ * Push is a host method. Pop requires a full native wavefront.
  */
 template<>
 class Queue<Direction::HostToDevice, Concurrency::SPSC> {
@@ -86,7 +86,7 @@ public:
             }
 
             // Check epoch: broadcast lane 7's value to all lanes
-            uint64_t epoch_raw = __shfl(my_val, 7, 64);
+            uint64_t epoch_raw = __shfl(my_val, 7);
             if (get_epoch(epoch_raw) != expected_epoch) {
                 return false;  // Queue empty
             }
@@ -94,7 +94,7 @@ public:
             // Gather payload from lanes 0-6 via __shfl and unpack into buf
             uint8_t* dst = static_cast<uint8_t*>(buf);
             for (int lane = 0; lane < 7; ++lane) {
-                uint64_t val = __shfl(my_val, lane, 64);
+                uint64_t val = __shfl(my_val, lane);
                 __builtin_memcpy(dst + lane * 8, &val, 8);
             }
 
@@ -135,7 +135,7 @@ public:
      * @param notify_interval Pops between GPU->CPU consumer_index notifications.
      *                        0 = default (capacity / 4). Smaller values reduce
      *                        CPU stalls but increase PCIe writes from GPU.
-     * @param device_slots If true, allocate slots in fine-grained device VRAM
+     * @param device_slots If true, allocate slots in CPU-writable device VRAM
      *                     (GPU reads locally, CPU writes via WC+mfence).
      *                     If false, use extended-scope host memory
      *                     (GPU reads via PCIe, CPU writes locally).

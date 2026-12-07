@@ -14,8 +14,8 @@
  *   - Wrap-around with small queue
  *   - Stress test with high volume
  *
- * All consumer kernels are launched with 64 threads per block (one wavefront).
- * Multiple consumers use multiple blocks (<<<N, 64>>>).
+ * All consumer kernels are launched with one native wavefront per block.
+ * Multiple consumers use multiple blocks.
  */
 
 #include <kiwi/queue/queue.hpp>
@@ -37,7 +37,7 @@ using namespace kiwi::queue;
 // ---------------------------------------------------------------------------
 
 // Single-wavefront consumer: pops num_msgs messages, stores values in results array.
-// Launch with <<<1, 64>>> (full wavefront).
+// Launch one full wavefront.
 __global__ void mpmc_h2d_consumer_kernel(MPMCH2DQueue::DeviceHandle queue,
                                           int num_msgs,
                                           uint32_t* results, int* pop_count) {
@@ -63,7 +63,7 @@ __global__ void mpmc_h2d_consumer_kernel(MPMCH2DQueue::DeviceHandle queue,
 
 // Multi-wavefront consumer: each block pops msgs_per_block messages.
 // Results are stored per-block: results[blockIdx.x * msgs_per_block + i].
-// Launch with <<<num_blocks, 64>>>.
+// Launch one full wavefront per block.
 __global__ void mpmc_h2d_multi_consumer_kernel(MPMCH2DQueue::DeviceHandle queue,
                                                 int msgs_per_block,
                                                 uint32_t* results,
@@ -158,7 +158,7 @@ TEST(MpmcH2dConcurrentTest, SingleProducerSingleConsumer) {
     KIWI_HIP_CHECK(hipMalloc(&pop_count_dev, sizeof(int)));
 
     // Launch consumer kernel first (it will poll for data)
-    mpmc_h2d_consumer_kernel<<<1, 64>>>(queue->device_handle(), NUM_MSGS,
+    mpmc_h2d_consumer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), NUM_MSGS,
                                          results_dev, pop_count_dev);
 
     // CPU pushes messages
@@ -205,7 +205,7 @@ TEST(MpmcH2dConcurrentTest, MultiProducerSingleConsumer) {
     KIWI_HIP_CHECK(hipMalloc(&pop_count_dev, sizeof(int)));
 
     // Launch consumer kernel first
-    mpmc_h2d_consumer_kernel<<<1, 64>>>(queue->device_handle(), TOTAL_MSGS,
+    mpmc_h2d_consumer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), TOTAL_MSGS,
                                          results_dev, pop_count_dev);
 
     // Launch CPU producer threads
@@ -272,7 +272,7 @@ TEST(MpmcH2dConcurrentTest, SingleProducerMultiConsumer) {
     KIWI_HIP_CHECK(hipMalloc(&pop_counts_dev, NUM_BLOCKS * sizeof(int)));
 
     // Launch multi-wavefront consumer
-    mpmc_h2d_multi_consumer_kernel<<<NUM_BLOCKS, 64>>>(
+    mpmc_h2d_multi_consumer_kernel<<<NUM_BLOCKS, wavefront_size()>>>(
         queue->device_handle(), MSGS_PER_BLOCK, results_dev, pop_counts_dev);
 
     // CPU pushes all messages
@@ -329,7 +329,7 @@ TEST(MpmcH2dConcurrentTest, MultiProducerMultiConsumer) {
     KIWI_HIP_CHECK(hipMalloc(&pop_counts_dev, NUM_BLOCKS * sizeof(int)));
 
     // Launch multi-wavefront consumer first
-    mpmc_h2d_multi_consumer_kernel<<<NUM_BLOCKS, 64>>>(
+    mpmc_h2d_multi_consumer_kernel<<<NUM_BLOCKS, wavefront_size()>>>(
         queue->device_handle(), MSGS_PER_BLOCK, results_dev, pop_counts_dev);
 
     // Launch CPU producer threads
@@ -394,7 +394,7 @@ TEST(MpmcH2dConcurrentTest, QueueFull) {
     KIWI_HIP_CHECK(hipMalloc(&results_dev, CAPACITY * sizeof(uint32_t)));
     KIWI_HIP_CHECK(hipMalloc(&pop_count_dev, sizeof(int)));
 
-    mpmc_h2d_try_pop_kernel<<<1, 64>>>(queue->device_handle(), results_dev,
+    mpmc_h2d_try_pop_kernel<<<1, wavefront_size()>>>(queue->device_handle(), results_dev,
                                         pop_count_dev, CAPACITY + 10);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
@@ -431,7 +431,7 @@ TEST(MpmcH2dConcurrentTest, WrapAround) {
     KIWI_HIP_CHECK(hipMalloc(&pop_count_dev, sizeof(int)));
 
     // Launch consumer kernel first (polls for data)
-    mpmc_h2d_consumer_kernel<<<1, 64>>>(queue->device_handle(), TOTAL_MSGS,
+    mpmc_h2d_consumer_kernel<<<1, wavefront_size()>>>(queue->device_handle(), TOTAL_MSGS,
                                          results_dev, pop_count_dev);
 
     // Launch CPU producer threads
@@ -499,7 +499,7 @@ TEST(MpmcH2dConcurrentTest, StressTest) {
     KIWI_HIP_CHECK(hipMalloc(&pop_counts_dev, NUM_BLOCKS * sizeof(int)));
 
     // Launch multi-wavefront consumer
-    mpmc_h2d_multi_consumer_kernel<<<NUM_BLOCKS, 64>>>(
+    mpmc_h2d_multi_consumer_kernel<<<NUM_BLOCKS, wavefront_size()>>>(
         queue->device_handle(), MSGS_PER_BLOCK, results_dev, pop_counts_dev);
 
     // Launch CPU producer threads
@@ -589,7 +589,7 @@ TEST(MpmcH2dConcurrentTest, QueueEmpty) {
     KIWI_HIP_CHECK(hipMalloc(&pop_count_dev, sizeof(int)));
 
     // Queue is empty, pop should fail
-    mpmc_h2d_try_pop_kernel<<<1, 64>>>(queue->device_handle(), results_dev,
+    mpmc_h2d_try_pop_kernel<<<1, wavefront_size()>>>(queue->device_handle(), results_dev,
                                         pop_count_dev, 1);
     KIWI_HIP_CHECK(hipDeviceSynchronize());
 
