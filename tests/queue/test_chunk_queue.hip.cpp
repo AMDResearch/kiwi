@@ -455,10 +455,12 @@ namespace {
 constexpr int kFaultMsgs = 200;
 constexpr int kFaultBytes = 48;  // two lines: chunks 0-5 payload, 6-7 padding
 
-/// Wait until this wave's stores have completed (GFX12 counts them apart).
+/// Wait for outstanding vector stores on the current architecture.
 __device__ __forceinline__ void wait_stores() {
 #if defined(__GFX12__)
     __asm__ volatile("s_wait_storecnt 0x0" ::: "memory");
+#elif defined(__GFX11__)
+    __asm__ volatile("s_waitcnt_vscnt null, 0" ::: "memory");
 #else
     __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #endif
