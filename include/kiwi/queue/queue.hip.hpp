@@ -27,7 +27,7 @@ enum class Direction {
 enum class Concurrency {
     SPSC,   ///< Single-producer single-consumer (no atomics)
     MPSC,   ///< Multi-producer single-consumer (device fetch-add claim)
-    MPMC    ///< Multi-producer multi-consumer (atomicAdd + CAS)
+    MPMC    ///< Multi-producer multi-consumer (CAS on each cursor)
 };
 
 /// Primary template — defined only via explicit specializations.

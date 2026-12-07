@@ -482,7 +482,7 @@ TEST(MpmcH2dConcurrentTest, WrapAround) {
 
 /// 7. StressTest: 8 CPU threads x 50000 messages = 400000 total.
 ///    4 GPU wavefronts pop. Queue capacity 1024.
-///    Forces heavy contention on both CPU CAS and GPU atomicAdd.
+///    Forces contention on both producer and consumer cursors.
 TEST(MpmcH2dConcurrentTest, StressTest) {
     constexpr int NUM_THREADS = 8;
     constexpr int MSGS_PER_THREAD = 50000;
@@ -599,6 +599,133 @@ TEST(MpmcH2dConcurrentTest, QueueEmpty) {
 
     KIWI_HIP_CHECK(hipFree(pop_count_dev));
     KIWI_HIP_CHECK(hipFree(results_dev));
+}
+
+struct TryPopResult {
+    uint64_t payload[7];
+    bool popped;
+    MPMCH2DQueue::DeviceHandle handle;
+};
+
+__global__ void try_one_pop(MPMCH2DQueue::DeviceHandle handle, TryPopResult* result) {
+    uint64_t payload[7];
+    const bool popped = handle.pop(payload);
+    handle.flush_consumer_index();
+    if (__lane_id() == 0) {
+        if (popped) __builtin_memcpy(result->payload, payload, sizeof(payload));
+        result->popped = popped;
+        result->handle = handle;
+    }
+}
+
+class MpmcH2dTryPopTest : public ::testing::Test {
+protected:
+    TryPopResult* result = nullptr;
+
+    void SetUp() override {
+        KIWI_HIP_CHECK(hipHostMalloc(&result, sizeof(*result), hipHostMallocCoherent));
+    }
+
+    void TearDown() override { KIWI_HIP_CHECK(hipHostFree(result)); }
+
+    void launch(MPMCH2DQueue::DeviceHandle handle) {
+        try_one_pop<<<1, wavefront_size()>>>(handle, result);
+        KIWI_HIP_CHECK(hipGetLastError());
+    }
+
+    template<typename Publish>
+    bool returns_empty(MPMCH2DQueue::DeviceHandle handle, Publish unblock) {
+        launch(handle);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        hipError_t status;
+        while ((status = hipStreamQuery(nullptr)) == hipErrorNotReady &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        // Let a regressed kernel finish so the failed assertion reports the hang.
+        if (status == hipErrorNotReady) unblock();
+        else KIWI_HIP_CHECK(status);
+        KIWI_HIP_CHECK(hipDeviceSynchronize());
+        return status == hipSuccess && !result->popped;
+    }
+};
+
+TEST_F(MpmcH2dTryPopTest, OneSlotRejectsOverwriteAndCanBeReused) {
+    MPMCH2DQueue queue(1);
+    const uint64_t overwrite[7]{};
+    for (uint64_t turn = 1; turn <= 4; ++turn) {
+        uint64_t payload[7];
+        for (int i = 0; i < 7; ++i) payload[i] = (turn << 32) | i;
+        ASSERT_TRUE(queue.push(payload));
+        ASSERT_FALSE(queue.push(overwrite));
+        launch(queue.device_handle());
+        KIWI_HIP_CHECK(hipDeviceSynchronize());
+        ASSERT_TRUE(result->popped);
+        EXPECT_EQ(std::memcmp(result->payload, payload, sizeof(payload)), 0);
+    }
+}
+
+TEST_F(MpmcH2dTryPopTest, StaleHandleCannotClaimAnEmptySlot) {
+    MPMCH2DQueue queue(4);  // advertise each published position
+    uint64_t payload[7]{1};
+    ASSERT_TRUE(queue.push(payload));
+    payload[0] = 2;
+    ASSERT_TRUE(queue.push(payload));
+    launch(queue.device_handle());
+    KIWI_HIP_CHECK(hipDeviceSynchronize());
+    ASSERT_TRUE(result->popped);
+    ASSERT_EQ(result->payload[0], 1u);
+
+    // Two waves get the same GPU-acquired prefix. The first wins the last
+    // message; the second must recheck its cursor after losing that CAS.
+    const auto handle = result->handle;
+    ASSERT_EQ(handle.consumer_index_estimate, 1u);
+    ASSERT_EQ(handle.producer_progress_cached, 2u);
+    launch(handle);
+    KIWI_HIP_CHECK(hipDeviceSynchronize());
+    ASSERT_TRUE(result->popped);
+    ASSERT_EQ(result->payload[0], 2u);
+    ASSERT_TRUE(returns_empty(handle, [&] { EXPECT_TRUE(queue.push(payload)); }));
+
+    payload[0] = 3;
+    ASSERT_TRUE(queue.push(payload));
+    launch(handle);
+    KIWI_HIP_CHECK(hipDeviceSynchronize());
+    ASSERT_TRUE(result->popped);
+    EXPECT_EQ(result->payload[0], 3u);
+}
+
+TEST_F(MpmcH2dTryPopTest, ProducerProgressStopsAtUnpublishedSlot) {
+    MPMCH2DQueue queue(16);  // advertise progress every four positions
+    uint64_t payload[7]{};
+    for (uint64_t i = 0; i < 4; ++i) {
+        payload[0] = i;
+        ASSERT_TRUE(queue.push(payload));
+    }
+    // Model a producer delayed between reserving slot 1 and publishing lane 7.
+    // The next producer at a notification boundary must stop at this hole.
+    auto* sequence = &queue.device_handle().slots[8 + 7];
+    const uint64_t ready = __atomic_load_n(sequence, __ATOMIC_RELAXED);
+    __atomic_store_n(sequence, ready - 1, __ATOMIC_RELAXED);
+    payload[0] = 4;
+    ASSERT_TRUE(queue.push(payload));
+    auto handle = queue.device_handle();
+    ASSERT_EQ(__atomic_load_n(handle.producer_progress, __ATOMIC_ACQUIRE), 1u);
+    launch(handle);
+    KIWI_HIP_CHECK(hipDeviceSynchronize());
+    ASSERT_TRUE(result->popped);
+    ASSERT_EQ(result->payload[0], 0u);
+    auto publish_delayed = [&] { __atomic_store_n(sequence, ready, __ATOMIC_RELEASE); };
+    ASSERT_TRUE(returns_empty(handle, publish_delayed));
+    publish_delayed();
+    for (uint64_t i = 1; i <= 4; ++i) {
+        launch(handle);
+        KIWI_HIP_CHECK(hipDeviceSynchronize());
+        ASSERT_TRUE(result->popped);
+        EXPECT_EQ(result->payload[0], i);
+    }
+    for (uint64_t i = 5; i <= 8; ++i) ASSERT_TRUE(queue.push(payload));
+    EXPECT_EQ(__atomic_load_n(handle.producer_progress, __ATOMIC_ACQUIRE), 9u);
 }
 
 int main(int argc, char** argv) {

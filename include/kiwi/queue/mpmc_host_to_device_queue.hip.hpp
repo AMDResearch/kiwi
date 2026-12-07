@@ -5,23 +5,10 @@
  * @file mpmc_host_to_device_queue.hip.hpp
  * @brief Queue<HostToDevice, MPMC> — multi-producer multi-consumer CPU-push, GPU-pop queue
  *
- * This queue supports multiple CPU threads pushing concurrently and multiple
- * GPU wavefronts popping concurrently. It uses:
- * - 64-byte wave-slots (56-byte payload in lanes 0-6, sequence number in lane 7)
- * - Vyukov-style sequence numbers for slot coordination
- * - CAS on host memory for producer slot claiming (allows returning false on full)
- * - atomicAdd on device memory for consumer slot claiming
- * - Two-level pre-check: L1 register compare (zero PCIe cost, passes ~99% of
- *   pops in throughput mode), L2 slot sequence ground truth (1 PCIe read,
- *   advances horizon by cap/4 to amortize future checks)
- * - Cached producer progress on GPU (reduces PCIe reads)
- * - Batched consumer progress notification from GPU to CPU
- * - s_sleep in slot spin-wait to reduce PCIe polling frequency
- *
- * Sequence protocol:
- *   seq == pos          -> slot is free, producer with this pos may write
- *   seq == pos + 1      -> slot contains data, consumer with this pos may read
- *   After consumer reads -> seq = pos + capacity (recycle for next round)
+ * CPU producers and GPU consumer waves claim positions with compare-and-swap.
+ * Each 64-byte slot holds 56 payload bytes and a sequence word in lane 7.
+ * A producer publishes its payload in that word. A consumer claims only a
+ * published position and recycles the slot after reading its payload.
  */
 
 #pragma once
@@ -43,35 +30,33 @@ namespace kiwi::queue {
  * can pop concurrently. Slot coordination uses Vyukov-style sequence
  * numbers stored in lane 7 of each wave-slot.
  *
- * GPU pop uses a two-level pre-check: L1 is a register compare against
- * cached producer_progress (zero PCIe cost, passes on ~99% of pops in
- * throughput mode). L2 checks the actual slot sequence (1 PCIe read)
- * and advances the cached horizon by cap/4 to amortize future checks.
- *
- * CPU push returns false if queue is full (Vyukov CAS-based, no wasted
- * positions).
- *
- * IMPORTANT: Each GPU block MUST call flush_consumer_index() before
- * returning from the kernel, otherwise the CPU will not see updated
- * consumer progress and may consider the queue full.
+ * A push returns false when the target slot is full. A pop returns false
+ * when the next position has no published message. Each consumer wave calls
+ * flush_consumer_index() before returning to publish its final progress.
  */
 template<>
 class Queue<Direction::HostToDevice, Concurrency::MPMC> {
+    // A ready slot has sequence free_sequence(pos) + 1. A one-slot ring
+    // needs separate free and ready phases even on consecutive positions.
+    static __host__ __device__ constexpr uint64_t free_sequence(uint64_t pos, size_t capacity) {
+        return capacity == 1 ? 2 * pos : pos;
+    }
+
 public:
     /**
      * @brief Lightweight device-side handle for kernel arguments
      *
      * Passed BY VALUE to kernels so scalar fields land in SGPRs.
      * The consumer_index field is a POINTER to device memory because
-     * multiple wavefronts share it via atomicAdd.
+     * multiple wavefronts claim positions via compare-and-swap.
      */
     struct DeviceHandle {
         volatile uint64_t* slots;              ///< extended-scope host memory
         uint64_t* consumer_progress_host;      ///< extended-scope host memory
         volatile uint64_t* producer_progress;  ///< extended-scope host memory
-        uint64_t* consumer_index;              ///< DEVICE memory pointer (atomicAdd target, shared by all wavefronts)
+        uint64_t* consumer_index;              ///< device cursor shared by all consumer waves
         uint64_t consumer_index_estimate;      ///< register, lower bound on consumer_index (avoids device mem read)
-        uint64_t producer_progress_cached;     ///< register, cached copy of producer_progress
+        uint64_t producer_progress_cached;     ///< exclusive end of the known published prefix
         size_t log2_capacity;                  ///< log2(capacity); capacity and mask derived from this
         size_t consumer_notify_interval;       ///< pops between consumer_progress notifications
         size_t pops_since_notify;              ///< counter, lives in SGPR
@@ -79,80 +64,39 @@ public:
         /**
          * @brief Pop one wave-slot from the queue (GPU-side, full wavefront)
          *
-         * Two-level pre-check minimizes PCIe traffic:
-         *   Level 1: Register compare (consumer_index_estimate vs producer_progress_cached).
-         *            Zero cost — passes on ~99% of pops in throughput mode.
-         *   Level 2: Slot sequence ground truth + producer_progress refresh.
-         *            Only when L1 fails (consumer caught up to known progress).
-         *            Checks slot seq first (cheap false return), then refreshes
-         *            producer_progress to push L1 horizon forward.
-         *
-         * After pre-check, atomicAdd claims a slot, lane 0 spins on slot
-         * sequence (8-byte PCIe reads with s_sleep), then all lanes read
-         * the 64-byte slot data cooperatively.
+         * CPU producers advertise a contiguous prefix of published positions.
+         * Beyond it a wave checks the slot sequence directly. Only the wave
+         * that advances the shared cursor owns the payload.
          *
          * @param buf Output buffer (must be at least 56 bytes)
-         * @return true if popped, false if queue is empty
+         * @return true if a message was popped, false if the next FIFO position is unpublished
          */
         __device__ bool pop(void* buf) {
             int lid = __lane_id();
             const size_t cap = 1ULL << log2_capacity;
 
-            // Level 1 pre-check: register compare (zero PCIe cost).
-            // In throughput mode, producer_progress_cached is far ahead of
-            // consumer_index_estimate, so this passes on nearly every pop.
-            if (static_cast<int64_t>(consumer_index_estimate - producer_progress_cached) >= 0) {
-                // Level 2: ground truth check + progress refresh.
-                // 1) Read consumer_index (device mem, fast) + slot seq (PCIe).
-                //    If no data → return false immediately (cheap: 1 device + 1 PCIe).
-                // 2) If data present, refresh producer_progress (PCIe) to push
-                //    the L1 horizon forward. This ensures L1 passes for the next
-                //    (pp - ci) pops without entering L2 again.
-                uint64_t ci = consumer_index_estimate;
-                uint64_t seq = 0;
-                if (lid == 0) {
-                    ci = *consumer_index;              // device memory read
-                    size_t sb = (ci & (cap - 1)) << 3;
-                    seq = slots[sb + 7];               // 8-byte PCIe read
-                }
-                ci = __shfl(ci, 0);
-                seq = __shfl(seq, 0);
-                consumer_index_estimate = ci;
+            uint64_t pos = consumer_index_estimate;
+            uint64_t published = producer_progress_cached;
+            int claimed = lid == 0 && try_claim(pos, published, cap);
+            pos = __shfl(pos, 0);
+            producer_progress_cached = __shfl(published, 0);
+            consumer_index_estimate = pos;
+            if (!__shfl(claimed, 0)) return false;
 
-                if (seq != ci + 1) {
-                    return false;  // Queue truly empty
-                }
-
-                // Data present. Refresh producer_progress to get accurate horizon.
-                uint64_t pp = producer_progress_cached;
-                if (lid == 0) {
-                    pp = *producer_progress;           // PCIe read
-                }
-                pp = __shfl(pp, 0);
-                producer_progress_cached = pp;
-            }
-
-            // Claim slot via atomicAdd on device memory
-            uint64_t claimed_pos;
-            if (lid == 0) {
-                claimed_pos = atomicAdd(
-                    reinterpret_cast<unsigned long long*>(consumer_index), 1ULL);
-            }
-            claimed_pos = __shfl(claimed_pos, 0);
-            consumer_index_estimate = claimed_pos + 1;
-
-            // Spin on lane 7 until data is ready (8-byte PCIe reads with s_sleep)
-            size_t slot_base = (claimed_pos & (cap - 1)) << 3;
-            if (lid == 0) {
-                while (slots[slot_base + 7] != claimed_pos + 1) {
-                    __builtin_amdgcn_s_sleep(1);
-                }
-            }
-
-            // Read all 8 lanes (coalesced 64-byte PCIe read)
+            consumer_index_estimate = pos + 1;
+            const size_t slot_base = (pos & (cap - 1)) << 3;
+            // Share lane 0's acquire with every lane that reads the payload.
+            sync_payload_lanes();
             uint64_t my_val = 0;
-            if (lid < 8) {
+            if (lid < 7) {
                 my_val = slots[slot_base + lid];
+            }
+            // All seven words are now in registers. Lane 7 can recycle the
+            // slot as soon as the other lanes have completed their reads.
+            sync_payload_lanes();
+            if (lid == 7) {
+                __hip_atomic_store(&slots[slot_base + 7], free_sequence(pos + cap, cap),
+                                   __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
 
             // Gather payload from lanes 0-6 via __shfl
@@ -162,16 +106,12 @@ public:
                 __builtin_memcpy(dst + lane * 8, &val, 8);
             }
 
-            // Recycle slot: sequence = claimed_pos + capacity
-            if (lid == 7) {
-                slots[slot_base + 7] = claimed_pos + cap;
-            }
-
             // Batched consumer_progress notification
             pops_since_notify++;
             if (pops_since_notify >= consumer_notify_interval) {
                 if (lid == 0) {
-                    *consumer_progress_host = consumer_index_estimate;
+                    __hip_atomic_store(consumer_progress_host, consumer_index_estimate,
+                                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 }
                 pops_since_notify = 0;
             }
@@ -182,20 +122,51 @@ public:
         /**
          * @brief Flush consumer_index to host memory
          *
-         * MUST be called by each block before the kernel returns so the CPU
-         * sees final consumer progress. Without this, the CPU may think the
-         * queue is still full on subsequent pushes.
-         *
-         * With multiple blocks, each reads the global consumer_index from
-         * device memory and writes it to consumer_progress_host. The last
-         * block to execute will write the highest (most recent) value.
+         * Call before returning to give subsequently created handles a
+         * recent consumer position. Concurrent waves may publish a stale
+         * estimate, which pop() checks against the shared device cursor.
          */
         __device__ void flush_consumer_index() {
             if (__lane_id() == 0) {
-                uint64_t ci = *consumer_index;  // read from device memory (fast)
-                *consumer_progress_host = ci;   // write to host memory
+                uint64_t ci = __hip_atomic_load(consumer_index, __ATOMIC_RELAXED,
+                                                __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(consumer_progress_host, ci, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_SYSTEM);
             }
             pops_since_notify = 0;
+        }
+
+    private:
+        // Lane 0 checks publication before advancing the shared cursor. A
+        // lost CAS supplies a fresh position, which must be checked again.
+        __device__ bool try_claim(uint64_t& pos, uint64_t& published, size_t cap) const {
+            for (;;) {
+                if (static_cast<int64_t>(pos - published) >= 0) {
+                    const size_t sequence_lane = ((pos & (cap - 1)) << 3) + 7;
+                    const uint64_t seq = __hip_atomic_load(&slots[sequence_lane], __ATOMIC_ACQUIRE,
+                                                           __HIP_MEMORY_SCOPE_SYSTEM);
+                    if (seq != free_sequence(pos, cap) + 1) {
+                        const uint64_t head = __hip_atomic_load(consumer_index, __ATOMIC_RELAXED,
+                                                                __HIP_MEMORY_SCOPE_AGENT);
+                        if (head == pos) return false;
+                        pos = head;
+                        continue;
+                    }
+                    published = __hip_atomic_load(producer_progress, __ATOMIC_ACQUIRE,
+                                                  __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+                if (__hip_atomic_compare_exchange_strong(consumer_index, &pos, pos + 1,
+                        __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {
+                    return true;
+                }
+            }
+        }
+
+        // Equivalent to HIP's __syncwarp() on toolchains that expose it.
+        __device__ static void sync_payload_lanes() {
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
         }
     };
 
@@ -204,8 +175,7 @@ public:
      *
      * @param capacity Number of wave-slots (must be power of 2)
      * @param notify_interval Pops between GPU->CPU consumer_progress notifications.
-     *                        0 = default (capacity / 4). Smaller values reduce
-     *                        CPU stalls but increase PCIe writes from GPU.
+     *                        0 = default (at least one, otherwise capacity / 4).
      * @throws queue_error if capacity is not a power of 2 or allocation fails
      */
     __host__ explicit Queue(size_t capacity, size_t notify_interval = 0);
@@ -247,6 +217,8 @@ public:
     __host__ DeviceHandle device_handle() const;
 
 private:
+    void publish_ready_prefix(uint64_t pos);
+
     // Configuration
     size_t capacity_;                          ///< Number of wave-slots (power of 2)
     size_t log2_capacity_;                     ///< log2(capacity_) for bitwise division
@@ -262,7 +234,7 @@ private:
     // The extended-scope host allocator manages this storage.
     uint64_t* producer_index_;
 
-    // Consumer index (device memory, shared across wavefronts via atomicAdd)
+    // Consumer index (device memory, shared across consumer waves)
     uint64_t* consumer_index_;
 
     // Consumer progress (extended-scope host memory, GPU writes batched, CPU reads)
