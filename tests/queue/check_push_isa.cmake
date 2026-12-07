@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 
-# Checks the gfx942 or gfx1100 ISA of the push kernels in isa_push_paths.hip.cpp:
+# Checks the gfx942, gfx1100 or gfx1201 ISA of the push kernels in isa_push_paths.hip.cpp:
 #
 #   cmake -DARCH=gfx1100 -DASM=<isa_push_paths_gfx1100.s> -P check_push_isa.cmake
 #
@@ -21,7 +21,7 @@
 # fetch-add and wait for credit with s_sleep. SPSC kernels use no atomics.
 
 file(READ "${ASM}" isa)
-if(ARCH STREQUAL "gfx1100")
+if(ARCH MATCHES "^gfx1[12]")
     set(chunk_store global_store_b128)
     set(claim global_atomic_add_u64)
 else()
@@ -61,7 +61,7 @@ foreach(kernel
         list(APPEND avoid flat_load)
     endif()
     set(bad "")
-    if(ARCH STREQUAL "gfx1100" AND NOT desc MATCHES "amdhsa_wavefront_size32 1\n")
+    if(ARCH MATCHES "^gfx1[12]" AND NOT desc MATCHES "amdhsa_wavefront_size32 1\n")
         list(APPEND bad "expected native wave32")
     endif()
     string(REGEX MATCH "v_cmp_[a-z]+_u64[^\n]*v\\[[0-9]+:[0-9]+\\], v\\[[0-9]+:[0-9]+\\]"

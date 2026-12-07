@@ -10,6 +10,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <kiwi/queue/detail/host_memory.hpp>
 #include <hip/hip_runtime.h>
 #include <atomic>
 #include <thread>
@@ -95,8 +96,8 @@ __global__ void write_without_fence_kernel(uint64_t* addr, uint64_t value) {
 }
 
 TEST(HardwareAssumptions, PCIeWriteVisibilityWithoutFence) {
-    uint64_t* host_addr;
-    HIP_CHECK(hipHostMalloc(&host_addr, sizeof(uint64_t), hipHostMallocCoherent));
+    // KIWI's uncached host memory: GFX12 L2 holds stores to cached host memory.
+    auto* host_addr = kiwi::queue::detail::host_malloc_uc<uint64_t>(1);
 
     constexpr uint64_t MAGIC_VALUE = 0xDEADBEEFCAFEBABEULL;
     *host_addr = 0;
@@ -129,7 +130,7 @@ TEST(HardwareAssumptions, PCIeWriteVisibilityWithoutFence) {
     EXPECT_TRUE(seen) << "CPU never saw GPU write (even after sync)";
     EXPECT_EQ(*host_addr, MAGIC_VALUE);
 
-    HIP_CHECK(hipHostFree(host_addr));
+    kiwi::queue::detail::host_free_uc(host_addr);
 }
 
 // Test 3: WAW ordering for same address

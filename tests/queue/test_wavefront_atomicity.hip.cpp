@@ -56,8 +56,8 @@ __global__ void wavefront_coalesced_write(uint64_t* slots,
         // Encodes: upper 56 bits = generation, lower 8 bits = thread id.
         slots[tid] = ((uint64_t)gen << 8) | (uint64_t)tid;
 
-        // No __threadfence_system() is needed. Extended-scope host memory is
-        // mapped uncached for GPU access on both MI300X and MI355X.
+        // No __threadfence_system() is needed: host_malloc_uc() memory is
+        // uncached for GPU access.
         //
         // slots is intentionally NOT __restrict__. Adding it lets the compiler
         // prove slots and ack do not alias, which can sink slot writes outside
@@ -83,6 +83,11 @@ __global__ void sequential_write(uint64_t* slots,
     for (int gen = 1; gen <= num_generations; gen++) {
         for (int i = 0; i < num_slots; i++) {
             slots[i] = ((uint64_t)gen << 8) | (uint64_t)i;
+#if defined(__GFX12__)
+            // One lane's stores otherwise reach the host nearly together;
+            // finish each one so the reader can observe the gap.
+            __asm__ volatile("s_wait_storecnt 0x0" ::: "memory");
+#endif
         }
         // Wait for CPU to acknowledge this generation.
         while (*ack < (uint64_t)gen) {}

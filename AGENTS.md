@@ -37,8 +37,11 @@ Use `#include <kiwi/queue/queue.hpp>` for the queue API. Canonical aliases are:
 Core invariants:
 
 - Capacity is a non-zero power of two.
-- Device queue operations use a full native wavefront (GFX9 wave64 or GFX11
-  wave32). Launch one wave with `kiwi::queue::wavefront_size()` threads.
+- Device queue operations use a full native wavefront (GFX9 wave64, GFX11 or
+  GFX12 wave32). Launch one wave with `kiwi::queue::wavefront_size()` threads.
+- Host memory the GPU writes and the CPU polls comes from `detail::host_malloc_uc`
+  (uncached). GFX12 L2 holds plain stores to cached host memory, such as
+  `hipHostMallocCoherent`.
 - Both D2H queues use a 16-byte chunk wire format (LL8: per chunk two halves
   of 4 B payload + 4 B signal, messages up to 512 B, capacity in 64-byte
   lines). On wave32 a collective message over 256 B uses one reservation.
