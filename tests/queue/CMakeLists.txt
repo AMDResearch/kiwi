@@ -44,7 +44,7 @@ if(KIWI_BUILD_INVOKE)
     file(GLOB_RECURSE KIWI_PUSH_ISA_HEADERS CONFIGURE_DEPENDS
          ${PROJECT_SOURCE_DIR}/include/kiwi/*.hpp)
     set(push_isa_outputs)
-    foreach(arch IN ITEMS gfx942 gfx1100)
+    foreach(arch IN ITEMS gfx942 gfx1100 gfx1201)
         set(asm ${CMAKE_CURRENT_BINARY_DIR}/isa_push_paths_${arch}.s)
         add_custom_command(
             OUTPUT ${asm}

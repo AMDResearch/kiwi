@@ -9,6 +9,7 @@
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
 
+#include <cstring>
 #include <string>
 
 namespace kiwi::queue::detail {
@@ -154,8 +155,20 @@ void* host_malloc_uc(std::size_t size) {
     ensure_hsa_runtime();
     hsa_agent_t gpu = current_gpu();
     void* ptr = nullptr;
+    // GFX12 caches other host memory in L2, where GPU stores may never reach
+    // a polling CPU. The flag needs ROCm 7.1.
+#if HSA_AMD_INTERFACE_VERSION_MINOR >= 14
+    const uint32_t alloc_flags = HSA_AMD_MEMORY_POOL_UNCACHED_FLAG;
+#else
+    const uint32_t alloc_flags = 0;
+    char name[64] = {};
+    check_hsa(hsa_agent_get_info(gpu, HSA_AGENT_INFO_NAME, name), "hsa_agent_get_info");
+    if (std::strncmp(name, "gfx12", 5) == 0) {
+        throw queue_error("KIWI on GFX12 requires ROCm 7.1 or newer");
+    }
+#endif
     check_hsa(hsa_amd_memory_pool_allocate(
-                  extended_scope_pool(gpu), size, 0, &ptr),
+                  extended_scope_pool(gpu), size, alloc_flags, &ptr),
               "hsa_amd_memory_pool_allocate");
 
     hsa_status_t status =

@@ -23,6 +23,7 @@ The HIP/C++ queue and invocation core has been tested on these GPUs:
 | MI308X | `gfx942` |
 | MI355X | `gfx950` |
 | Radeon PRO W7900 (native wave32, C++ core) | `gfx1100` |
+| Radeon RX 9070 XT (native wave32, C++ core) | `gfx1201` |
 
 ## Performance
 

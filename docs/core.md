@@ -28,9 +28,9 @@ Device-to-host queues carry messages of up to **512 bytes** in **16-byte chunks*
 
 ## Requirements
 
-- The C++ core supports native wave64 on Instinct MI250X (`gfx90a`), MI300X and MI308X (`gfx942`), and MI355X (`gfx950`), and native wave32 on Radeon PRO W7900 (`gfx1100`). CMake detects the architecture with `rocminfo` and falls back to `gfx942` when no GPU is visible.
+- The C++ core supports native wave64 on Instinct MI250X (`gfx90a`), MI300X and MI308X (`gfx942`), and MI355X (`gfx950`), and native wave32 on Radeon PRO W7900 (`gfx1100`) and Radeon RX 9070 XT (`gfx1201`). CMake detects the architecture with `rocminfo` and falls back to `gfx942` when no GPU is visible.
 - ROCm/HIP installation, usually under `/opt/rocm` or pointed to by `ROCM_PATH`/`HIP_PATH`.
-- ROCr with an allocatable extended-scope fine-grained host memory pool.
+- ROCr with an allocatable extended-scope fine-grained host memory pool. `gfx1201` needs ROCm 7.1 or newer.
 - CMake 3.21 or newer.
 - C++17 compiler support.
 - Network access during CMake configure if tests or benchmarks are enabled, because CMake FetchContent downloads GoogleTest and CLI11.
@@ -397,8 +397,9 @@ Make sure the device consumer calls `flush_consumer_index()` before returning fr
 ### Unexpected empty queue or missing data
 
 Run the hardware-assumption tests and the relevant concurrent tests. Queue-owned
-host storage uses ROCr's extended-scope fine-grained pool so GPU accesses use an
-uncached mapping on both MI300X and MI355X. This allows the CPU and GPU to
+host storage comes from ROCr's extended-scope fine-grained pool, allocated
+uncached (ROCm 7.1 or newer; GFX12 caches host memory without the flag), so GPU
+accesses use an uncached mapping. This allows the CPU and GPU to
 observe updates while a kernel remains active without requiring
 `__threadfence_system()` or architecture-specific volatile stores.
 

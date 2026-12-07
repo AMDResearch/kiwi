@@ -455,6 +455,15 @@ namespace {
 constexpr int kFaultMsgs = 200;
 constexpr int kFaultBytes = 48;  // two lines: chunks 0-5 payload, 6-7 padding
 
+/// Wait until this wave's stores have completed (GFX12 counts them apart).
+__device__ __forceinline__ void wait_stores() {
+#if defined(__GFX12__)
+    __asm__ volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+    __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
+}
+
 /// Pushes two-line messages like push_lanes(), except that chunk `victim` is
 /// stored 20 us after the rest of its message. With `late_half` 0 or 1, only
 /// that 8-byte half of the victim chunk (data lo + sig 0, or data hi + sig 1)
@@ -494,7 +503,7 @@ __global__ void fault_kernel(H h, int victim, int late_half) {
         const uint64_t half[2] = {c[0] | uint64_t{c[1]} << 32, c[2] | uint64_t{c[3]} << 32};
         if (lane < static_cast<int>(lines * 4) && lane != victim) *p = c;
         if (lane == victim && late_half >= 0) halves[1 - late_half] = half[1 - late_half];
-        __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        wait_stores();
         const uint64_t t0 = wall_clock64();
         while (wall_clock64() - t0 < 2000) __builtin_amdgcn_s_sleep(8);  // 20 us
         if (lane == victim) {
@@ -504,7 +513,7 @@ __global__ void fault_kernel(H h, int victim, int late_half) {
                 *p = c;
             }
         }
-        __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        wait_stores();
     }
 }
 

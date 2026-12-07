@@ -58,8 +58,9 @@
 #include <cstdint>
 #include <type_traits>
 
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__GFX9__) && !defined(__GFX11__)
-#error "KIWI device-to-host queues require GFX9 or GFX11"
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__GFX9__) && !defined(__GFX11__) && \
+    !defined(__GFX12__)
+#error "KIWI device-to-host queues require GFX9, GFX11 or GFX12"
 #endif
 
 namespace kiwi::queue {
