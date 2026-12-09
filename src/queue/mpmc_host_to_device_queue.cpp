@@ -11,14 +11,15 @@
  * Push uses the standard Vyukov bounded MPMC pattern:
  *   1. Load producer_index
  *   2. Read sequence from target slot
- *   3. If seq == pos: CAS producer_index to claim, write data, set seq = pos + 1
- *   4. If seq < pos: queue full (slot not recycled), return false
- *   5. If seq > pos: another producer took this slot, retry
+ *   3. Claim a free slot with CAS, write the payload and publish the ready sequence.
+ *   4. Return false if the previous lap still owns the slot.
+ *   5. Retry if another producer advanced the cursor.
  */
 
 #include <kiwi/queue/mpmc_host_to_device_queue.hip.hpp>
 #include <kiwi/queue/detail/host_memory.hpp>
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <cassert>
@@ -29,7 +30,7 @@ namespace kiwi::queue {
 Queue<Direction::HostToDevice, Concurrency::MPMC>::Queue(
     size_t capacity, size_t notify_interval)
     : capacity_(capacity)
-    , log2_capacity_(__builtin_ctzll(capacity))
+    , log2_capacity_(0)
     , capacity_mask_(capacity - 1)
     , notify_interval_(notify_interval == 0 ? capacity / 4 : notify_interval)
     , slots_(nullptr)
@@ -42,6 +43,8 @@ Queue<Direction::HostToDevice, Concurrency::MPMC>::Queue(
     if (capacity_ == 0 || (capacity_ & (capacity_ - 1)) != 0) {
         throw queue_error("Queue capacity must be a power of 2");
     }
+
+    log2_capacity_ = __builtin_ctzll(capacity_);
 
     // Ensure notify_interval is at least 1
     if (notify_interval_ == 0) {
@@ -63,7 +66,7 @@ Queue<Direction::HostToDevice, Concurrency::MPMC>::Queue(
         for (int lane = 0; lane < 7; lane++) {
             slots_[i * 8 + lane] = 0;
         }
-        slots_[i * 8 + 7] = i;  // sequence number = slot index
+        slots_[i * 8 + 7] = free_sequence(i, capacity_);
     }
 
     // Allocate extended-scope host memory for producer index.
@@ -75,7 +78,7 @@ Queue<Direction::HostToDevice, Concurrency::MPMC>::Queue(
     }
     *producer_index_ = 0;
 
-    // Allocate device memory for consumer index (GPU atomicAdd target)
+    // Allocate the shared device-side consumer cursor.
     try {
         KIWI_HIP_CHECK(hipMalloc(&consumer_index_, sizeof(uint64_t)));
     } catch (...) {
@@ -127,6 +130,31 @@ Queue<Direction::HostToDevice, Concurrency::MPMC>::~Queue() {
     }
 }
 
+// Publish a contiguous prefix. A later CPU producer can finish before an
+// earlier one, so its own position alone is insufficient evidence.
+void Queue<Direction::HostToDevice, Concurrency::MPMC>::publish_ready_prefix(uint64_t pos) {
+    uint64_t prefix = __atomic_load_n(producer_progress_, __ATOMIC_ACQUIRE);
+    const uint64_t end = pos + 1;
+    const uint64_t distance = end - prefix;
+    if (static_cast<int64_t>(distance) <= 0) return;
+
+    // Owning pos already proves that pos - capacity was consumed. Scan at
+    // most one lap, accepting slots that were published and already recycled.
+    uint64_t next = end - std::min<uint64_t>(distance, capacity_);
+    for (; next != end; ++next) {
+        const size_t sequence_lane = ((next & capacity_mask_) << 3) + 7;
+        const uint64_t seq = __atomic_load_n(&slots_[sequence_lane], __ATOMIC_ACQUIRE);
+        const uint64_t ready = free_sequence(next, capacity_) + 1;
+        if (static_cast<int64_t>(seq - ready) < 0) break;
+    }
+    if (next != prefix) {
+        // Another producer winning this CAS has also advanced the prefix.
+        // Consumers check the individual slot beyond the advertised boundary.
+        __atomic_compare_exchange_n(producer_progress_, &prefix, next, false,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+}
+
 bool Queue<Direction::HostToDevice, Concurrency::MPMC>::push(const void* data) {
     while (true) {
         uint64_t pos = __atomic_load_n(producer_index_, __ATOMIC_RELAXED);
@@ -135,7 +163,8 @@ bool Queue<Direction::HostToDevice, Concurrency::MPMC>::push(const void* data) {
 
         // Read sequence from lane 7
         uint64_t seq = __atomic_load_n(&slots_[slot_base + 7], __ATOMIC_ACQUIRE);
-        int64_t dif = static_cast<int64_t>(seq) - static_cast<int64_t>(pos);
+        const uint64_t free = free_sequence(pos, capacity_);
+        int64_t dif = static_cast<int64_t>(seq - free);
 
         if (dif == 0) {
             // Slot is free for this producer position. Try to claim it.
@@ -147,22 +176,12 @@ bool Queue<Direction::HostToDevice, Concurrency::MPMC>::push(const void* data) {
                     slots_[slot_base + lane] = pack_wave_lane(data, lane, 0);
                 }
 
-                // Write sequence = pos + 1 (signals "data ready for consumer")
-                __atomic_store_n(&slots_[slot_base + 7], pos + 1, __ATOMIC_RELEASE);
+                // Publish the payload to a consumer checking this position.
+                __atomic_store_n(&slots_[slot_base + 7], free + 1, __ATOMIC_RELEASE);
 
-                // Batch producer_progress updates: only update when pos crosses
-                // a notification boundary (every capacity/4 pushes).
-                // Use monotonic CAS to prevent backwards writes when producers
-                // complete out of order.
-                size_t notify_mask = (capacity_ >> 2) - 1;  // capacity/4 - 1
+                const size_t notify_mask = capacity_ >= 4 ? (capacity_ >> 2) - 1 : 0;
                 if ((pos & notify_mask) == 0) {
-                    uint64_t new_pp = pos + 1;
-                    uint64_t old_pp = __atomic_load_n(producer_progress_, __ATOMIC_RELAXED);
-                    while (old_pp < new_pp) {
-                        if (__atomic_compare_exchange_n(producer_progress_, &old_pp, new_pp,
-                                                        /*weak=*/true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-                            break;
-                    }
+                    publish_ready_prefix(pos);
                 }
 
                 return true;
@@ -177,15 +196,14 @@ bool Queue<Direction::HostToDevice, Concurrency::MPMC>::push(const void* data) {
 
 Queue<Direction::HostToDevice, Concurrency::MPMC>::DeviceHandle
 Queue<Direction::HostToDevice, Concurrency::MPMC>::device_handle() const {
-    uint64_t cp = *consumer_progress_;
-    uint64_t pp = *producer_progress_;
+    uint64_t cp = __atomic_load_n(consumer_progress_, __ATOMIC_RELAXED);
     return DeviceHandle{
         .slots = slots_,
         .consumer_progress_host = consumer_progress_,
         .producer_progress = producer_progress_,
         .consumer_index = consumer_index_,
         .consumer_index_estimate = cp,   // start at consumer_progress (safe lower bound)
-        .producer_progress_cached = pp,  // start at current producer_progress
+        .producer_progress_cached = cp,  // first pop acquires publication on the GPU
         .log2_capacity = log2_capacity_,
         .consumer_notify_interval = notify_interval_,
         .pops_since_notify = 0
