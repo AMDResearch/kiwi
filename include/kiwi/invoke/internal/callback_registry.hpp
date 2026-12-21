@@ -17,8 +17,8 @@ public:
     CallbackRegistry() = default;
 
     // Register a callback, returns callback ID (0-255)
-    template<typename... Args>
-    uint8_t register_callback(std::function<void(Args...)> func) {
+    template<typename... Args, typename R>
+    uint8_t register_callback(std::function<R(Args...)> func) {
         if (callbacks_.size() >= 256) {
             throw std::runtime_error("Callback registry full (max 256 callbacks)");
         }

@@ -111,10 +111,10 @@ static void test_heap_layout(const kiwi::ep::config_t& cfg) {
            == cfg.protocol_epoch_offset() + sizeof(uint64_t));
     assert(cfg.count_alltoall_ingress_offset()
            == cfg.count_alltoall_egress_offset()
-              + collective_region);
+              + 2 * collective_region);
     assert(cfg.barrier_alltoall_egress_offset()
            == cfg.count_alltoall_ingress_offset()
-              + collective_region);
+              + 2 * collective_region);
     assert(cfg.barrier_alltoall_region_size()
            == 2 * collective_region);
     assert(cfg.barrier_alltoall_ingress_offset()

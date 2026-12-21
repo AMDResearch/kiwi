@@ -21,6 +21,8 @@ struct post_put_cmd_desc_t {
     int rank;
     int heap_id;
     int readiness_slot;
+    uint32_t readiness_value;
+    uint32_t send_fence;  // nonzero: post under the proxy send fence
 };
 
 struct post_put_cmd_desc_multicast_t {
@@ -31,6 +33,8 @@ struct post_put_cmd_desc_multicast_t {
     uintptr_t readiness_flags_offset;
     int heap_id;
     int n;
+    uint32_t readiness_value;
+    uint32_t send_fence;  // nonzero: post under the proxy send fence
     int readiness_slots[EP_COMM_MAX_DESTS];
     int ranks[EP_COMM_MAX_DESTS];
 };

@@ -17,6 +17,13 @@ namespace kiwi::ep {
 // Host/proxy-side callback for the EP hybrid all-to-all.
 void ep_all2all_callback(internal::ep_cmd_desc_all2all_t desc);
 
+// Round-size bits each sender ORs into its count cells, so that every rank
+// derives the same per-round decisions (see EP_SEND_FENCE_MIN_PEER_BYTES).
+inline constexpr uint32_t EP_COUNT_LARGE_ROUND_BIT = 1u << 31;
+inline constexpr uint32_t EP_COUNT_FENCE_ROUND_BIT = 1u << 30;
+inline constexpr uint32_t EP_COUNT_FLAG_MASK =
+    EP_COUNT_LARGE_ROUND_BIT | EP_COUNT_FENCE_ROUND_BIT;
+
 struct ep_all2all_ticket_t {
     uint32_t protocol_epoch = 0;
 };
@@ -27,14 +34,14 @@ __device__ inline void post_all2all_exchange(
         const ep_gcontext_t& gctx, ep_comm_handle_t& handle,
         const uint32_t* send_values, uint32_t protocol_epoch,
         uint64_t* egress, uint64_t* own_ingress,
-        size_t ingress_offset) {
+        size_t ingress_offset, uint32_t value_flags = 0) {
     const int lane = threadIdx.x % EP_WAVE_SIZE;
     KIWI_EP_ASSERT(protocol_epoch != 0,
                    "hybrid all-to-all protocol epoch is zero");
 
     for (int dest = lane; dest < gctx.world_size; dest += EP_WAVE_SIZE) {
         const uint32_t value =
-            send_values != nullptr ? send_values[dest] : 0;
+            (send_values != nullptr ? send_values[dest] : 0) | value_flags;
         const uint64_t packed =
             (static_cast<uint64_t>(protocol_epoch) << 32) | value;
         const int target_node =
@@ -103,21 +110,30 @@ __device__ inline void wait_all2all_exchange(
 
 __device__ inline ep_all2all_ticket_t post_all2all(
         const ep_gcontext_t& gctx, ep_comm_handle_t& handle,
-        const uint32_t* send_counts) {
-    const uint32_t protocol_epoch = ep_protocol_epoch_begin(gctx);
+        const uint32_t* send_counts, uint32_t protocol_epoch,
+        uint32_t value_flags = 0) {
     post_all2all_exchange(
         gctx, handle, send_counts, protocol_epoch,
-        gctx.count_alltoall_egress(),
-        gctx.count_alltoall_ingress(),
-        gctx.count_alltoall_ingress_offset);
+        gctx.count_alltoall_egress(protocol_epoch),
+        gctx.count_alltoall_ingress(protocol_epoch),
+        gctx.count_alltoall_ingress_epoch_offset(protocol_epoch),
+        value_flags);
     return ep_all2all_ticket_t{protocol_epoch};
+}
+
+__device__ inline ep_all2all_ticket_t post_all2all(
+        const ep_gcontext_t& gctx, ep_comm_handle_t& handle,
+        const uint32_t* send_counts) {
+    return post_all2all(gctx, handle, send_counts,
+                        ep_protocol_epoch_begin(gctx));
 }
 
 __device__ inline void wait_all2all(
         const ep_gcontext_t& gctx, ep_all2all_ticket_t ticket,
         uint64_t* recv_counts) {
     wait_all2all_exchange(
-        gctx, ticket.protocol_epoch, gctx.count_alltoall_ingress_offset,
+        gctx, ticket.protocol_epoch,
+        gctx.count_alltoall_ingress_epoch_offset(ticket.protocol_epoch),
         recv_counts);
 }
 

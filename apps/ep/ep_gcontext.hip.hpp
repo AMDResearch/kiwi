@@ -140,21 +140,23 @@ struct ep_gcontext_t {
             heap_base + protocol_epoch_offset);
     }
 
-    __device__ uint64_t* count_alltoall_egress() const {
+    __device__ uint64_t* count_alltoall_egress(
+            uint32_t protocol_epoch) const {
         return reinterpret_cast<uint64_t*>(
-            heap_base + count_alltoall_egress_offset);
+            heap_base + count_alltoall_egress_offset
+            + barrier_alltoall_bank_offset(protocol_epoch));
     }
 
-    __device__ uint64_t* count_alltoall_ingress() const {
+    __device__ uint64_t* count_alltoall_ingress(
+            uint32_t protocol_epoch) const {
         return reinterpret_cast<uint64_t*>(
-            heap_base + count_alltoall_ingress_offset);
+            heap_base + count_alltoall_ingress_epoch_offset(protocol_epoch));
     }
 
-    __device__ uint64_t* count_alltoall_peer_ingress(
-            int source_lane) const {
-        return reinterpret_cast<uint64_t*>(
-            count_alltoall_local_peer_heap_bases[source_lane]
-            + count_alltoall_ingress_offset);
+    __host__ __device__ size_t count_alltoall_ingress_epoch_offset(
+            uint32_t protocol_epoch) const {
+        return count_alltoall_ingress_offset
+             + barrier_alltoall_bank_offset(protocol_epoch);
     }
 
     __host__ __device__ size_t barrier_alltoall_bank_bytes() const {
@@ -267,17 +269,18 @@ __device__ inline uint32_t ep_protocol_epoch_begin(
     const int lane = threadIdx.x % EP_WAVE_SIZE;
     uint32_t epoch = 0;
     if (lane == 0) {
-        const uint64_t current_epoch =
-            __atomic_load_n(gctx.protocol_epoch(), __ATOMIC_ACQUIRE);
-        const uint64_t completed_barrier_epoch =
-            __atomic_load_n(gctx.device_workspace.barrier_counter(),
-                            __ATOMIC_ACQUIRE);
+        // Kernel boundaries order these with the previous round, so relaxed
+        // agent-scope accesses avoid system-scope cache invalidation.
+        const uint64_t completed_barrier_epoch = __hip_atomic_load(
+            gctx.device_workspace.barrier_counter(), __ATOMIC_RELAXED,
+            __HIP_MEMORY_SCOPE_AGENT);
+        const uint64_t current_epoch = __hip_atomic_fetch_add(
+            gctx.protocol_epoch(), 1ULL, __ATOMIC_RELAXED,
+            __HIP_MEMORY_SCOPE_AGENT);
         KIWI_EP_ASSERT(
             current_epoch == completed_barrier_epoch,
             "protocol epoch and barrier completion counter diverged");
-        const uint64_t next_epoch =
-            __atomic_add_fetch(gctx.protocol_epoch(), 1ULL,
-                               __ATOMIC_RELAXED);
+        const uint64_t next_epoch = current_epoch + 1;
         KIWI_EP_ASSERT(
             next_epoch <= UINT32_MAX,
             "uint32 protocol epoch space exhausted");
@@ -291,8 +294,9 @@ __device__ inline uint32_t ep_protocol_epoch_current(
     const int lane = threadIdx.x % EP_WAVE_SIZE;
     uint32_t epoch = 0;
     if (lane == 0) {
-        const uint64_t current_epoch =
-            __atomic_load_n(gctx.protocol_epoch(), __ATOMIC_ACQUIRE);
+        const uint64_t current_epoch = __hip_atomic_load(
+            gctx.protocol_epoch(), __ATOMIC_RELAXED,
+            __HIP_MEMORY_SCOPE_AGENT);
         KIWI_EP_ASSERT(
             current_epoch != 0 && current_epoch <= UINT32_MAX,
             "current protocol epoch is invalid");

@@ -246,6 +246,20 @@ argument values are ignored, but its arguments must be valid references to
 readable objects; it may read them. For example,
 `invoke_lane_masked(id, i < n, data[i < n ? i : 0])` rather than `data[i]`.
 
+### Retrying a host callback
+
+A host callback may return `kiwi::invoke::CallbackStatus` instead of `void`,
+which means `Done`. On `Retry`, `progress()` parks the message and returns.
+The next `progress()` on that endpoint re-runs it with the same arguments
+before popping anything newer, so queue order holds.
+
+- Decide `Retry` before any side effect: the callback re-runs from the top.
+- An endpoint that may get a retrying callback needs one `progress()` caller
+  at a time. Without `Retry`, `progress()` keeps no state between messages.
+- A poll loop that skips endpoints whose queue is not `ready()` must still
+  progress an endpoint while `Context::has_pending(endpoint_id)` is true.
+  Call `has_pending()` only from that endpoint's `progress()` caller.
+
 ### Cached host polling for device-to-host queues
 
 `host_poll_state()` returns an opaque host-side state that caches the next
@@ -255,7 +269,7 @@ that might consume messages—not on the common empty polling path:
 
 ```cpp
 auto poll_state = queue->host_poll_state();
-if (poll_state.ready()) {
+if (poll_state.ready() || context.has_pending(endpoint_id)) {
     context.progress(endpoint_id);
     poll_state.refresh();  // progress may have advanced the queue
 }

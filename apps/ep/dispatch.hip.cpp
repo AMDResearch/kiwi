@@ -373,11 +373,11 @@ __global__ void dispatch(
         static_cast<size_t>(bid * kDispatchWavesPerBlock + wf_in_blk);
     auto dispatch_handle = gctx.comm.get_handle(dispatch_endpoint_id);
 
-    // invoke invoke is wave-cooperative. Block 0 / wave 0 publishes the
-    // active endpoint prefix through endpoint 0 before any EP traffic uses it.
-    if (bid == 0 && wf_in_blk == 0) {
-        publish_active_queue_count(gctx, dispatch_handle);
-    }
+    // Every block reads the round epoch before the pre-unpack grid barrier;
+    // block 0 advances the stored epoch only after that barrier.
+    const uint64_t prev_epoch = __hip_atomic_load(
+        gctx.protocol_epoch(), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const uint32_t round_epoch = static_cast<uint32_t>(prev_epoch + 1);
 
     if (bid == 0 && threadIdx.x == 0) {
         dispatch_debug_store_time(debug_time_buf, dispatch_debug_slot::entry);
@@ -391,6 +391,7 @@ __global__ void dispatch(
         dispatch_debug_store_meta(debug_time_meta, 7, 0); // self recv; filled later
     }
 
+    __shared__ int32_t s_send_counts[EP_MAX_WORLD_SIZE];
     __shared__ int s_num_unique[kDispatchWavesPerBlock]; // number of unique destinations for each per-token slot
     __shared__ int s_num_post[kDispatchWavesPerBlock]; // number of compact route-list destinations per token slot that need a posted communication operation
     __shared__ int s_unique_dests[kDispatchWavesPerBlock][MAX_TOPK_SUPPORTED]; // compact route-list destinations for each per-token slot
@@ -417,36 +418,65 @@ __global__ void dispatch(
         waves_per_token_candidate > 0 ? waves_per_token_candidate : 1;
 
     ep_all2all_ticket_t count_all2all_ticket{};
+    // Payload is posted before the count exchange completes, so these use
+    // this rank's own size; combine uses every rank's.
+    const uint64_t round_bytes = static_cast<uint64_t>(num_tokens) * topk
+        * dispatch_put_bytes(gctx);
+    const bool large_round =
+        round_bytes > EP_BLOCK_MIN_PEER_BYTES * world_size;
+    const bool send_fence = !large_round
+        && round_bytes > EP_SEND_FENCE_MIN_PEER_BYTES * world_size;
 
     // =====================================================================
     // Phase 0: Prescan routing and start count all2all (block 0)
     // =====================================================================
     if (bid == 0) {
         dispatch_prescan_unique_dest_counts(
-            gctx, d_expert_indices, num_tokens, dispatch_dest_token_counts);
+            gctx, d_expert_indices, num_tokens, s_send_counts);
         if (tid == 0) {
             dispatch_debug_store_time(
                 debug_time_buf, dispatch_debug_slot::count_prescan_done);
         }
 
         if (wf_in_blk == 0) {
-            __builtin_amdgcn_s_waitcnt(0);
             count_all2all_ticket = post_all2all(
                 gctx, dispatch_handle,
-                reinterpret_cast<const uint32_t*>(
-                    dispatch_dest_token_counts));
+                reinterpret_cast<const uint32_t*>(s_send_counts),
+                round_epoch,
+                large_round ? EP_COUNT_LARGE_ROUND_BIT
+                : send_fence ? EP_COUNT_FENCE_ROUND_BIT : 0u);
             if (lane == 0) {
                 dispatch_debug_store_time(
                     debug_time_buf,
                     dispatch_debug_slot::count_all2all_started);
             }
+            // Endpoint 0 is always polled, so the active-prefix update may
+            // follow the count post.
+            publish_active_queue_count(gctx, dispatch_handle);
+            if (large_round) {
+                wait_all2all(gctx, count_all2all_ticket,
+                             device_workspace.all2all_counts_recv());
+            }
         }
+        for (int r = tid; r < world_size; r += blockDim.x) {
+            dispatch_dest_token_counts[r] = s_send_counts[r];
+        }
+    }
+
+    if (large_round) {
+        grid_barrier_ticket_t counts_ticket = grid_barrier_arrive(
+            device_workspace.grid_barrier(), static_cast<uint32_t>(num_blocks));
+        grid_barrier_wait(device_workspace.grid_barrier(), counts_ticket);
     }
 
     // =====================================================================
     // Phase 1: Pack and send slots (all blocks)
     // =====================================================================
-    for (int base_token = bid * stage_tokens_per_block;
+    // Block 0 owns the count exchange; give it the last token chunk so small
+    // rounds post their payload from other blocks without waiting for it.
+    const int token_chunk =
+        num_blocks > 1 ? (bid + num_blocks - 1) % num_blocks : bid;
+    for (int base_token = token_chunk * stage_tokens_per_block;
          base_token < num_tokens;
          base_token += num_blocks * stage_tokens_per_block) {
         const int remaining = num_tokens - base_token;
@@ -640,7 +670,8 @@ __global__ void dispatch(
                         gctx, payload_mc,
                         dispatch_put_src_ptr(gctx, staging),
                         dispatch_put_bytes(gctx), heap_id, chunk_n,
-                        gctx.dispatch_readiness_flags_offset);
+                        gctx.dispatch_readiness_flags_offset, round_epoch,
+                        send_fence);
                 }
                 __builtin_amdgcn_s_waitcnt(0);
                 __builtin_amdgcn_wave_barrier();
@@ -746,7 +777,8 @@ __global__ void dispatch(
                         payload_readiness_flag_publish(
                             gctx.peer_dispatch_readiness_flags(
                                 s_item_unique_dests[u])
-                            + flag_index);
+                            + flag_index,
+                            round_epoch);
                     }
                 }
             }
@@ -774,8 +806,10 @@ __global__ void dispatch(
             volatile uint64_t* all2all_recv =
                 reinterpret_cast<volatile uint64_t*>(
                     device_workspace.all2all_counts_recv());
-            wait_all2all(gctx, count_all2all_ticket,
-                         device_workspace.all2all_counts_recv());
+            if (!large_round) {  // large rounds waited in phase 0
+                wait_all2all(gctx, count_all2all_ticket,
+                             device_workspace.all2all_counts_recv());
+            }
             // all2all_recv[r] is the number of dispatch rows this rank will
             // receive from producer rank r.  Load the per-source vector across
             // wave lanes, publish recv_counts[r] for map construction, and
@@ -783,8 +817,12 @@ __global__ void dispatch(
             // counts in lane 0.
             int32_t lane_total = 0;
             int32_t lane_remote = 0;
+            uint32_t lane_flags = 0;
             for (int r = lane; r < world_size; r += EP_WAVE_SIZE) {
-                const int32_t c = static_cast<int32_t>(all2all_recv[r]);
+                const uint32_t raw = static_cast<uint32_t>(all2all_recv[r]);
+                lane_flags |= raw & EP_COUNT_FLAG_MASK;
+                const int32_t c =
+                    static_cast<int32_t>(raw & ~EP_COUNT_FLAG_MASK);
                 recv_counts[r] = c;
                 lane_total += c;
                 if (r != rank_me) {
@@ -794,6 +832,7 @@ __global__ void dispatch(
             for (int offset = EP_WAVE_SIZE / 2; offset > 0; offset >>= 1) {
                 lane_total += __shfl_down(lane_total, offset);
                 lane_remote += __shfl_down(lane_remote, offset);
+                lane_flags |= __shfl_down(lane_flags, offset);
             }
             // The wave barrier only synchronizes control flow.  Drain the lanes'
             // recv_counts[] stores before lane 0 reads that vector below.
@@ -809,6 +848,7 @@ __global__ void dispatch(
 
                 recv_counts[world_size] = total;
                 *device_workspace.recv_count() = total;
+                *device_workspace.round_flags() = lane_flags;
                 dispatch_debug_store_meta(debug_time_meta, 4, total);
                 dispatch_debug_store_meta(debug_time_meta, 6, remote_recv);
                 dispatch_debug_store_meta(debug_time_meta, 7,
@@ -871,6 +911,17 @@ __global__ void dispatch(
             device_workspace.dest_token_counts()[r] = 0;
         }
         if (tid == 0) {
+            KIWI_EP_ASSERT(prev_epoch < UINT32_MAX,
+                           "uint32 protocol epoch space exhausted");
+            __hip_atomic_store(gctx.protocol_epoch(), prev_epoch + 1,
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            // The round closes without a barrier; keep the check in
+            // ep_protocol_epoch_begin satisfied for standalone collectives.
+            __hip_atomic_store(device_workspace.barrier_counter(),
+                               prev_epoch + 1, __ATOMIC_RELAXED,
+                               __HIP_MEMORY_SCOPE_AGENT);
+        }
+        if (tid == 0) {
             dispatch_debug_store_time(
                 debug_time_buf,
                 dispatch_debug_slot::unpack_barrier_released);
@@ -914,7 +965,8 @@ __global__ void dispatch(
         if (src_rank != rank_me && lane == 0) {
             payload_readiness_flag_wait(
                 dispatch_payload_readiness_flag(
-                    gctx, src_rank, local_slot));
+                    gctx, src_rank, local_slot),
+                round_epoch);
         }
         __builtin_amdgcn_wave_barrier();
 

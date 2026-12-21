@@ -656,8 +656,8 @@ def run_graph_bench_once(
         # The combined timing loop replays dispatch and then combine, so the
         # shared debug buffer contains the final combine kernel.  Print combine
         # first.  Do not capture or replay a standalone combine-only graph
-        # envelope: rcomp's combine-exit barrier guards the next dispatch, and
-        # combine-only graph replay is not a valid EP protocol.  Then replay one
+        # envelope: combine-only graph replay is not a valid EP protocol.
+        # Then replay one
         # untimed dispatch graph to capture dispatch phase timestamps without
         # perturbing reported metrics.
         print_combine_debug_timing(kiwi_ep_ext, op, cfg, iter_idx, "graph")
@@ -810,14 +810,7 @@ COMBINE_RCOMP_DEBUG_LABELS = [
     "entry",
     "rcomp_combine_work_start",
     "block0_pack_post_done",
-    "local_pack_barrier_wait_start",
-    "combine_exit_barrier_posted_after_pack",
-    "all_blocks_local_pack_ready",
-    "accumulation_start",
     "block0_accumulation_done",
-    "all_blocks_accumulation_done",
-    "wait_for_combine_exit_barrier",
-    "combine_exit_barrier_complete",
 ]
 
 DISPATCH_RCOMP_DEBUG_LABELS = [

@@ -28,15 +28,28 @@ inline constexpr size_t align_up(size_t value, size_t alignment) {
 // Register-array helpers in dispatch/combine assume topk stays small.
 // Keep one shared bound across strategies so dispatch and combine agree.
 inline constexpr int MAX_TOPK_SUPPORTED = 16;
+// Dispatch counts per-destination sends in LDS.
+inline constexpr int EP_MAX_WORLD_SIZE = 1024;
+// Back-to-back phases contend on the NIC: a rank's next-phase WRITEs overtake
+// the previous phase's tail to slower peers. Each rank sizes its round by its
+// expected dispatch payload per destination rank under uniform routing,
+// num_tokens * topk * slot bytes / world_size. A round above
+// EP_SEND_FENCE_MIN_PEER_BYTES and at most EP_BLOCK_MIN_PEER_BYTES posts
+// payload under the proxy send fence. A larger round instead holds dispatch's
+// payload until the count exchange completes, that is, until every peer has
+// finished its previous combine. Dispatch decides from this rank's own size;
+// combine fences when some rank's round is fenced and none is larger.
+inline constexpr uint64_t EP_SEND_FENCE_MIN_PEER_BYTES = 256ull << 10;
+inline constexpr uint64_t EP_BLOCK_MIN_PEER_BYTES = 1ull << 20;
 inline constexpr int EP_WAVE_SIZE = 64;
 inline constexpr int EP_WAVES_PER_BLOCK = 16;
 inline constexpr int EP_THREADS_PER_BLOCK = EP_WAVE_SIZE * EP_WAVES_PER_BLOCK;
 inline constexpr size_t EP_SLOT_ALIGNMENT = 64;
 
-// Payload readiness flags are one byte each, but several source ranks' flags
+// Payload readiness flags are four-byte epochs, and several source ranks' flags
 // can be written by different QPs at close to the same time (raw RDMA PUTs
 // from different proxy threads/peers, or HIP IPC stores from same-host
-// peers). When flags are packed one byte per slot, several of them share a
+// peers). When flags are packed densely, several of them share a
 // cache line, and writes from different QPs into that shared line appear to
 // serialize at the NIC/memory controller. Padding every flag out to its own
 // cache line removes that false sharing.
@@ -449,14 +462,16 @@ struct config_t {
         return static_cast<size_t>(world_size) * sizeof(uint64_t);
     }
 
+    // Count egress and ingress each hold two epoch-parity banks, so a rank can
+    // post round e+1 while a peer may still read round e.
     size_t count_alltoall_ingress_offset() const {
         return count_alltoall_egress_offset()
-             + count_alltoall_region_size();
+             + 2 * count_alltoall_region_size();
     }
 
     size_t barrier_alltoall_egress_offset() const {
         return count_alltoall_ingress_offset()
-             + count_alltoall_region_size();
+             + 2 * count_alltoall_region_size();
     }
 
     size_t barrier_alltoall_region_size() const {

@@ -196,21 +196,20 @@ __device__ inline void copy_slot_metadata_block(
     }
 }
 
-// Payload readiness flags are stored in the symmetric heap. Use explicit
-// system-scope accesses for both raw-RDMA and HIP-IPC publication, polling,
-// and resets.
-__device__ inline void payload_readiness_flag_publish(uint8_t* flag) {
-    ep_store_system_scope(flag, static_cast<uint8_t>(1));
+// Payload readiness flags are stored in the symmetric heap. Each flag holds
+// the protocol epoch of the round that last filled its slot, so a waiter
+// matches its own round and flags never need a reset. Use explicit
+// system-scope accesses for both raw-RDMA and HIP-IPC publication and polling.
+__device__ inline void payload_readiness_flag_publish(uint8_t* flag,
+                                                      uint32_t epoch) {
+    ep_store_system_scope(reinterpret_cast<uint32_t*>(flag), epoch);
 }
 
-__device__ inline void payload_readiness_flag_wait(const uint8_t* flag) {
-    while (ep_load_system_scope<uint8_t>(flag) == 0) {
+__device__ inline void payload_readiness_flag_wait(const uint8_t* flag,
+                                                   uint32_t epoch) {
+    while (ep_load_system_scope<uint32_t>(flag) != epoch) {
         __builtin_amdgcn_s_sleep(1);
     }
-}
-
-__device__ inline void payload_readiness_flag_reset(uint8_t* flag) {
-    ep_store_system_scope(flag, static_cast<uint8_t>(0));
 }
 
 } // namespace kiwi::ep
@@ -218,22 +217,6 @@ __device__ inline void payload_readiness_flag_reset(uint8_t* flag) {
 #include "comm/transport.hip.hpp"
 
 namespace kiwi::ep {
-
-__device__ inline int32_t device_atomic_load_acquire(const int32_t* ptr) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
-#else
-    return *ptr;
-#endif
-}
-
-__device__ inline uint64_t device_atomic_load_acquire(const uint64_t* ptr) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
-#else
-    return *ptr;
-#endif
-}
 
 struct grid_barrier_ticket_t {
     // Target generation to wait for.  A ticket is satisfied once the barrier
@@ -258,21 +241,24 @@ grid_barrier_phase_reached(uint32_t observed, uint32_t target) {
 // block's pre-barrier work to acquire waiters.  The last expected participant
 // publishes the next generation with the arrival count reset to zero.  The
 // returned ticket names that next generation, so waiting on a future ticket
-// cannot be satisfied by an older phase.
+// cannot be satisfied by an older phase. Agent scope suffices: data for peers
+// or the NIC uses system-scope stores that are drained before arrival.
 __device__ inline grid_barrier_ticket_t
 grid_barrier_arrive(uint64_t* grid_barrier, uint32_t expected_participants) {
     __syncthreads();
 
     uint64_t old = 0;
     if (threadIdx.x == 0) {
-        old = __atomic_fetch_add(grid_barrier, 1ULL, __ATOMIC_RELEASE);
+        old = __hip_atomic_fetch_add(grid_barrier, 1ULL, __ATOMIC_RELEASE,
+                                     __HIP_MEMORY_SCOPE_AGENT);
         const uint32_t phase = grid_barrier_phase(old);
         const uint32_t arrival_count =
             static_cast<uint32_t>(old & 0xffffffffu) + 1u;
         if (arrival_count == expected_participants) {
             const uint64_t next =
                 static_cast<uint64_t>(phase + 1u) << 32;
-            __atomic_store_n(grid_barrier, next, __ATOMIC_RELEASE);
+            __hip_atomic_store(grid_barrier, next, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 
@@ -286,8 +272,8 @@ __device__ inline void grid_barrier_wait(const uint64_t* grid_barrier,
     if (threadIdx.x == 0) {
         uint32_t observed_phase;
         do {
-            observed_phase =
-                grid_barrier_phase(device_atomic_load_acquire(grid_barrier));
+            observed_phase = grid_barrier_phase(__hip_atomic_load(
+                grid_barrier, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
             if (!grid_barrier_phase_reached(observed_phase, ticket.phase)) {
                 __builtin_amdgcn_s_sleep(1);
             }
@@ -303,8 +289,9 @@ __device__ inline void flat_to_rank_slot_direct(
     out_local_slot = gctx.device_workspace.recv_local_slot_map()[flat_idx];
 }
 
-// Endpoint 0 is always in the active prefix. Invoke this callback with every
-// lane in block 0 / wave 0 before that wave uses endpoint 0 for EP traffic.
+// Endpoint 0 is always in the active prefix and always polled. Invoke this
+// callback with every lane in block 0 / wave 0; it never blocks on remote
+// progress, so it may follow that wave's own posts on endpoint 0.
 __device__ inline void publish_active_queue_count(
         const ep_gcontext_t& gctx, ep_comm_handle_t& endpoint_zero_handle) {
     internal::ep_cmd_desc_active_queues_t desc;
@@ -317,6 +304,7 @@ __device__ inline void publish_active_queue_count(
 class ep_context_t {
 public:
     explicit ep_context_t(const config_t& cfg);
+    // Collective like construction: every rank must destroy its context.
     ~ep_context_t();
 
     ep_context_t(const ep_context_t&) = delete;
@@ -451,7 +439,7 @@ void dispatch_enqueue(ep_context_t& ctx, ep_gcontext_t& gctx,
 // d_expert_scales: accepted for MORI API compatibility; combine currently
 //                  returns no scale output and does not consume this tensor
 // d_topk_ids: original topk expert IDs (same as dispatch input)
-// d_output: accumulated output buffer
+// d_output: accumulated output buffer; must not overlap d_expert_output
 // num_tokens: number of original tokens on this rank (same as dispatch input)
 
 void combine(ep_context_t& ctx, ep_gcontext_t& gctx,

@@ -340,7 +340,7 @@ public:
         torch::Tensor output = combine_output_;
         if (!out_obj.is_none()) {
             output = out_obj.cast<torch::Tensor>();
-            validate_combine_output(output, num_tokens);
+            validate_combine_output(output, input, num_tokens);
         }
 
         const float* weights_ptr = nullptr;
@@ -507,6 +507,7 @@ public:
 
 private:
     void validate_combine_output(const torch::Tensor& output,
+                                 const torch::Tensor& input,
                                  int num_tokens) const {
         if (!output.defined()) {
             throw std::runtime_error("combine out must be a defined tensor");
@@ -535,6 +536,12 @@ private:
         }
         if (!output.is_contiguous()) {
             throw std::runtime_error("combine out must be contiguous");
+        }
+        const auto* out_begin = static_cast<const char*>(output.data_ptr());
+        const auto* in_begin = static_cast<const char*>(input.data_ptr());
+        if (out_begin < in_begin + input.nbytes() &&
+            in_begin < out_begin + output.nbytes()) {
+            throw std::runtime_error("combine out must not overlap input");
         }
     }
 
@@ -714,7 +721,8 @@ PYBIND11_MODULE(kiwi_ep_ext, m) {
              py::arg("input"), py::arg("weights").none(true),
              py::arg("indices"), py::arg("out") = py::none(),
              "Asynchronously combine contiguous expert results into an "
-             "operator-owned output buffer or the supplied out tensor. MORI "
+             "operator-owned output buffer or the supplied out tensor, which "
+             "must not overlap input. MORI "
              "launch kwargs such as block_num/warp_per_block are accepted "
              "and ignored.")
         .def("combine_send",

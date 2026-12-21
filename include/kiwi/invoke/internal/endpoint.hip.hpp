@@ -37,6 +37,11 @@ public:
         return dispatcher_->progress(max_callbacks);
     }
 
+    // True while a retried callback waits for the next progress().
+    bool has_pending() const {
+        return dispatcher_->has_pending();
+    }
+
     // Get queue capacity
     size_t capacity() const {
         return queue_->capacity();

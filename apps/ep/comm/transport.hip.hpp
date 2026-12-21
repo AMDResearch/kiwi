@@ -27,7 +27,7 @@ __device__ inline void post_put(
         const ep_gcontext_t& gctx, ep_comm_handle_t& handle,
         int heap_id, int rank, void* local_buffer, size_t size,
         uintptr_t remote_disp, uintptr_t readiness_flags_offset,
-        int readiness_slot) {
+        int readiness_slot, uint32_t readiness_value, bool send_fence) {
     internal::post_put_cmd_desc_t desc;
     desc.ep_context = gctx.host_context;
     desc.local_buffer = reinterpret_cast<uintptr_t>(local_buffer);
@@ -37,6 +37,8 @@ __device__ inline void post_put(
     desc.rank = rank;
     desc.heap_id = heap_id;
     desc.readiness_slot = readiness_slot;
+    desc.readiness_value = readiness_value;
+    desc.send_fence = send_fence ? 1u : 0u;
     handle.post_desc(gctx.post_put_cb_id, desc);
 }
 
@@ -64,23 +66,27 @@ __device__ inline void ep_multicast_desc_set_rank_disp(
 __device__ inline void ep_multicast_desc_set_scalars(
         const ep_gcontext_t& gctx, ep_multicast_cmd_desc_t* desc,
         void* local_buffer, size_t size, int heap_id, int n,
-        uintptr_t readiness_flags_offset) {
+        uintptr_t readiness_flags_offset, uint32_t readiness_value,
+        bool send_fence) {
     desc->ep_context = gctx.host_context;
     desc->local_buffer = reinterpret_cast<uintptr_t>(local_buffer);
     desc->size = size;
     desc->readiness_flags_offset = readiness_flags_offset;
     desc->heap_id = heap_id;
     desc->n = n;
+    desc->readiness_value = readiness_value;
+    desc->send_fence = send_fence ? 1u : 0u;
 }
 
 __device__ inline void ep_post_put(
         const ep_gcontext_t& gctx, ep_comm_handle_t& handle,
         int heap_id, int rank, void* local_buffer, size_t size,
         uintptr_t remote_disp, uintptr_t readiness_flags_offset,
-        int readiness_slot) {
+        int readiness_slot, uint32_t readiness_value, bool send_fence) {
     post_put(gctx, handle, heap_id, rank,
                         local_buffer, size, remote_disp,
-                        readiness_flags_offset, readiness_slot);
+                        readiness_flags_offset, readiness_slot,
+                        readiness_value, send_fence);
 }
 
 } // namespace kiwi::ep

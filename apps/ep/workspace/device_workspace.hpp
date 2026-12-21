@@ -27,6 +27,7 @@ struct ep_device_workspace_layout_t {
     size_t token_to_dispatch_recv_slot_offset = 0;
     size_t barrier_counter_offset = 0;
     size_t all2all_counts_recv_offset = 0;
+    size_t round_flags_offset = 0;
     size_t num_bytes = 0;
 
     ep_device_workspace_layout_t() = default;
@@ -68,6 +69,8 @@ struct ep_device_workspace_layout_t {
         all2all_counts_recv_offset =
             reserve(static_cast<size_t>(cfg.world_size) * sizeof(uint64_t),
                     alignof(uint64_t));
+        round_flags_offset =
+            reserve(sizeof(uint32_t), alignof(uint32_t));
         num_bytes = align_up(off, 16);
     }
 
@@ -127,6 +130,10 @@ struct ep_device_workspace_t {
     }
     __host__ __device__ uint64_t* all2all_counts_recv() const {
         return ptr<uint64_t>(layout.all2all_counts_recv_offset);
+    }
+    // OR of every rank's EP_COUNT_FLAG_MASK bits; identical on every rank.
+    __host__ __device__ uint32_t* round_flags() const {
+        return ptr<uint32_t>(layout.round_flags_offset);
     }
 };
 

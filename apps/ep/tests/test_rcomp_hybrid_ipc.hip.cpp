@@ -25,6 +25,7 @@ namespace {
 
 constexpr int kIters = 8;
 constexpr int kWordsPerPayload = 16;
+constexpr uint32_t kProofEpoch = 1;
 
 __host__ __device__ uint64_t expected_word(int rank, int iter, int word) {
     return 0x6a09e667f3bcc909ULL
@@ -69,7 +70,8 @@ __global__ void rcomp_hybrid_ipc_proof_kernel(
             const size_t flag_index =
                 gctx.payload_readiness_flag_index(gctx.rank_me, iter);
             kiwi::ep::payload_readiness_flag_publish(
-                gctx.peer_dispatch_readiness_flags(peer) + flag_index);
+                gctx.peer_dispatch_readiness_flags(peer) + flag_index,
+                kProofEpoch);
         }
         __builtin_amdgcn_s_waitcnt(0);
         __syncthreads();
@@ -83,7 +85,7 @@ __global__ void rcomp_hybrid_ipc_proof_kernel(
                 gctx.payload_readiness_flag_index(peer, iter);
             uint8_t* local_flag =
                 gctx.dispatch_readiness_flags() + flag_index;
-            kiwi::ep::payload_readiness_flag_wait(local_flag);
+            kiwi::ep::payload_readiness_flag_wait(local_flag, kProofEpoch);
 
             const uint64_t* local_payload =
                 reinterpret_cast<const uint64_t*>(
@@ -104,7 +106,8 @@ __global__ void rcomp_hybrid_ipc_proof_kernel(
                     }
                 }
             }
-            kiwi::ep::payload_readiness_flag_reset(local_flag);
+            kiwi::ep::ep_store_system_scope(
+                reinterpret_cast<uint32_t*>(local_flag), 0u);
             ++observed_flags;
         }
         result[0] = mismatches;

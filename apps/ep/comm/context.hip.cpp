@@ -124,6 +124,56 @@ static void raw_network_report_bad_completion(
         outstanding);
 }
 
+// Fenced WRITEs carry their phase in user_context so that their CQE releases
+// the matching per-proxy counter. Control WRITEs use nullptr.
+static void* send_fence_tag(send_phase_t phase) {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(phase) + 1);
+}
+
+static void send_fence_complete(void* user_context) {
+    if (user_context == nullptr) {
+        return;
+    }
+    const uintptr_t tag = reinterpret_cast<uintptr_t>(user_context) - 1;
+    tl_send_fence
+        ->outstanding(tl_proxy_thread_idx, static_cast<send_phase_t>(tag))
+        .fetch_sub(1, std::memory_order_release);
+}
+
+static send_phase_t other_phase(send_phase_t phase) {
+    return phase == send_phase_t::DISPATCH ? send_phase_t::COMBINE
+                                           : send_phase_t::DISPATCH;
+}
+
+bool proxy_network_fence_try_reserve(send_phase_t phase, uint32_t round,
+                                     uint64_t writes, void** user_context) {
+    send_fence_t* fence = tl_send_fence;
+    if (fence == nullptr) {
+        *user_context = nullptr;
+        return true;
+    }
+    std::atomic<uint32_t>& admitted = fence->admitted();
+    const uint32_t seq = 2 * round + static_cast<uint32_t>(phase);
+    uint32_t current = admitted.load();
+    // Only a newer phase waits for the other phase to drain. WRITEs of the
+    // admitted or an older phase post at once, so a straggler never flips the
+    // fence back.
+    if (static_cast<int32_t>(seq - current) > 0) {
+        if (!fence->drained(other_phase(phase))) {
+            return false;
+        }
+        // Losing the CAS is fine if another proxy admitted this phase or a
+        // newer one; otherwise retry later.
+        if (!admitted.compare_exchange_strong(current, seq)
+            && static_cast<int32_t>(seq - current) > 0) {
+            return false;
+        }
+    }
+    fence->outstanding(tl_proxy_thread_idx, phase).fetch_add(writes);
+    *user_context = send_fence_tag(phase);
+    return true;
+}
+
 static void raw_network_progress() {
     if (tl_raw_network_outstanding == 0) {
         return;
@@ -140,6 +190,7 @@ static void raw_network_progress() {
             raw_network_account_completion(
                 status.opcode, tl_raw_network_outstanding);
         if (completion == raw_network_cq_completion_t::WRITE) {
+            send_fence_complete(status.user_context);
             continue;
         }
         if (completion
@@ -193,6 +244,20 @@ void proxy_network_record_posted_write(lci::error_t error) {
     ++tl_raw_network_outstanding;
 }
 
+void send_fence_t::reset(int num_threads) {
+    num_threads_ = num_threads;
+    admitted_.store(0);
+    counters_ = num_threads > 0
+        ? std::make_unique<padded_counter_t[]>(
+              static_cast<size_t>(num_threads) * 2)
+        : nullptr;
+}
+
+static bool send_fence_enabled() {
+    const char* value = std::getenv("KIWI_EP_SEND_FENCE");
+    return value == nullptr || std::string(value) != "0";
+}
+
 } // namespace internal
 
 ep_comm_context_t::ep_comm_context_t(
@@ -200,7 +265,8 @@ ep_comm_context_t::ep_comm_context_t(
         size_t queue_capacity)
     : runtime_(std::move(requested_device_name)), num_queues_(num_queues),
       num_devices_(num_devices),
-      active_queue_request_(num_queues) {
+      active_queue_request_(num_queues),
+      send_fence_enabled_(internal::send_fence_enabled()) {
     if (num_queues_ <= 0) {
         throw std::invalid_argument(
             "kiwi::ep::ep_comm_context_t: num_endpoints=" +
@@ -303,6 +369,7 @@ void ep_comm_context_t::spawn_proxy_threads(int num_threads) {
     }
     assert(proxy_threads_.empty());
     stop_proxy_threads_.store(false, std::memory_order_relaxed);
+    send_fence_.reset(send_fence_enabled_ ? num_threads : 0);
 
     // Resolve the CPU set on the spawning thread, which has the context's
     // HIP device selected.
@@ -339,9 +406,19 @@ void ep_comm_context_t::proxy_thread_func(int thread_id,
     internal::tl_device_idx = device_idx;
     internal::tl_device = devices_[device_idx];
     internal::tl_proxy_thread_idx = thread_id;
+    internal::tl_send_fence =
+        send_fence_.enabled() ? &send_fence_ : nullptr;
 
-    std::vector<std::pair<int, ep_queue_t::HostPollState>>
-        endpoint_poll_states;
+    struct proxy_endpoint_t {
+        int q;
+        // Cached has_pending(q): reading it on every idle sweep costs latency.
+        // Only this thread's progress(q) changes it. Sits in q's padding.
+        bool parked;
+        ep_queue_t::HostPollState poll_state;
+    };
+    static_assert(sizeof(proxy_endpoint_t) == 32,
+                  "keep two endpoints per cache line for the idle sweep");
+    std::vector<proxy_endpoint_t> endpoints;
     // Radix-fold ownership spreads active endpoint prefixes across proxies
     // without aliasing regularly spaced producer endpoints. Scan endpoint IDs
     // in order so this proxy's list remains sorted for the prefix break below.
@@ -350,8 +427,8 @@ void ep_comm_context_t::proxy_thread_func(int thread_id,
             != thread_id) {
             continue;
         }
-        endpoint_poll_states.emplace_back(
-            q, gc_context_->raw_queue(q)->host_poll_state());
+        endpoints.push_back({q, gc_context_->has_pending(q),
+                             gc_context_->raw_queue(q)->host_poll_state()});
     }
     // Poll every provisioned endpoint until a launch-driven shrink has drained
     // its retiring queues. This keeps the first launch safe before its control
@@ -364,23 +441,27 @@ void ep_comm_context_t::proxy_thread_func(int thread_id,
 
         bool had_ready_endpoint = false;
         bool retiring_queues_empty = true;
-        for (auto& [q, poll_state] : endpoint_poll_states) {
+        for (auto& [q, parked, poll_state] : endpoints) {
             if (q >= active_state.polling_count()) {
-                // endpoint_poll_states is ordered by increasing endpoint
-                // index, so no later endpoint can be active.
+                // endpoints is ordered by increasing endpoint index, so no
+                // later endpoint can be active.
                 break;
             }
             poll_state.refresh();
-            if (!poll_state.ready()) {
+            // An endpoint with a parked (fence-blocked) callback still needs
+            // progress, even when its queue is empty.
+            if (!poll_state.ready() && !parked) {
                 continue;
             }
 
             had_ready_endpoint = true;
             gc_context_->progress(
                 q, internal::kEpMaxCallbacksPerEndpointSweep);
+            parked = gc_context_->has_pending(q);
             poll_state.refresh();
             internal::proxy_network_progress();
-            if (active_state.is_retiring_queue(q) && poll_state.ready()) {
+            if (active_state.is_retiring_queue(q)
+                && (poll_state.ready() || parked)) {
                 retiring_queues_empty = false;
             }
         }
@@ -401,17 +482,18 @@ void ep_comm_context_t::proxy_thread_func(int thread_id,
     bool made_progress = false;
     do {
         made_progress = false;
-        for (auto& [q, poll_state] : endpoint_poll_states) {
-            made_progress |=
-                gc_context_->progress(
-                    q, internal::kEpMaxCallbacksPerEndpointSweep)
-                != 0;
+        for (auto& [q, parked, poll_state] : endpoints) {
+            const size_t ran = gc_context_->progress(
+                q, internal::kEpMaxCallbacksPerEndpointSweep);
+            parked = gc_context_->has_pending(q);
+            made_progress |= ran != 0 || parked;
             poll_state.refresh();
             internal::proxy_network_progress();
         }
     } while (made_progress);
     internal::raw_network_drain();
 
+    internal::tl_send_fence = nullptr;
     internal::tl_proxy_thread_idx = -1;
     internal::tl_device_idx = -1;
 }

@@ -153,6 +153,18 @@ __global__ void multi_callback_kernel(
     handle.invoke(cb3, static_cast<uint32_t>(10), static_cast<float>(3.14f));
 }
 
+// Alternates a void callback and a retrying one
+__global__ void retry_order_kernel(
+    DeviceContext* ctx,
+    uint8_t plain,
+    uint8_t gated
+) {
+    auto handle = ctx->get_device_handle(0);
+    for (uint32_t i = 0; i < 4; ++i) {
+        handle.invoke(i % 2 == 0 ? plain : gated, i);
+    }
+}
+
 // Test: Simple signal (no arguments)
 TEST(KiwiInvokeConcurrentTest, SimpleSignal) {
     kiwi::invoke::Context ctx(1, 1024);
@@ -401,6 +413,46 @@ TEST(KiwiInvokeConcurrentTest, BoundedProgress) {
     executed = ctx.progress(0);
     EXPECT_EQ(executed, 2);
     EXPECT_EQ(counter.load(), 10);
+}
+
+// Test: a Retry parks its message, stops progress(), and re-runs it with the
+// same arguments before anything newer, so queue order holds
+TEST(KiwiInvokeConcurrentTest, RetryKeepsOrder) {
+    using kiwi::invoke::CallbackStatus;
+    kiwi::invoke::Context ctx(1, 1024);
+
+    std::vector<uint32_t> ran;
+    std::vector<uint32_t> attempts;
+    bool blocked = true;
+    std::function<CallbackStatus(uint32_t)> gated = [&](uint32_t v) {
+        attempts.push_back(v);
+        if (blocked) {
+            return CallbackStatus::Retry;
+        }
+        ran.push_back(v);
+        return CallbackStatus::Done;
+    };
+    std::function<void(uint32_t)> plain = [&](uint32_t v) { ran.push_back(v); };
+    uint8_t gated_id = ctx.register_callback(gated);
+    uint8_t plain_id = ctx.register_callback(plain);
+
+    retry_order_kernel<<<1, 64>>>(ctx.device_context(), plain_id, gated_id);
+    KIWI_HIP_CHECK(hipDeviceSynchronize());
+
+    EXPECT_FALSE(ctx.has_pending(0));
+    EXPECT_EQ(ctx.progress(0), 1u);
+    EXPECT_TRUE(ctx.has_pending(0));
+    EXPECT_EQ(ctx.progress(0), 0u);
+    EXPECT_TRUE(ctx.has_pending(0));
+    EXPECT_EQ(ran, (std::vector<uint32_t>{0}));
+    EXPECT_EQ(attempts, (std::vector<uint32_t>{1, 1}));
+
+    blocked = false;
+    EXPECT_EQ(ctx.progress(0, 2), 2u);
+    EXPECT_FALSE(ctx.has_pending(0));
+    EXPECT_EQ(ctx.progress(0), 1u);
+    EXPECT_EQ(ran, (std::vector<uint32_t>{0, 1, 2, 3}));
+    EXPECT_EQ(attempts, (std::vector<uint32_t>{1, 1, 1, 3}));
 }
 
 // Test: Queue full handling

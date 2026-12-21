@@ -83,8 +83,8 @@ environment variables, EP sizes that control-only pool to 8,192 packets and the
 default device's receive queue to 4,096 entries. Its 512-byte packets accommodate
 EP's largest 256-byte setup exchange while reducing the pool to 4 MiB. Each
 remote RDMA payload PUT is
-followed on the same QP by a one-byte write to a receiver-owned readiness flag
-in the symmetric heap. Set `config_t::rcomp_backend =
+followed on the same QP by a four-byte epoch write to a receiver-owned
+readiness flag in the symmetric heap. Set `config_t::rcomp_backend =
 rcomp_backend_t::HYBRID`, pass `rcomp_backend="hybrid"` through the Python
 bindings, or use `--rcomp-backend hybrid` in the EP benchmark harness to direct
 exact-hostname-local, non-self payloads through HIP IPC while remote peers

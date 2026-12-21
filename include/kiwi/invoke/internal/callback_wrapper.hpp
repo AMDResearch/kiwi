@@ -7,10 +7,20 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <cstdint>
 #include <cstddef>
 
 namespace kiwi::invoke {
+
+// What a host callback may return instead of void (which means Done). Retry
+// must be decided before any side effect: the dispatcher re-runs the callback
+// later with the same arguments, before anything newer from its endpoint.
+enum class CallbackStatus {
+    Done,
+    Retry
+};
+
 namespace internal {
 
 // Type-erased callback wrapper
@@ -18,9 +28,12 @@ class CallbackWrapper {
 public:
     CallbackWrapper() : expected_arg_bytes_(0) {}
 
-    // Create wrapper from typed callback function
-    template<typename... Args>
-    static CallbackWrapper create(std::function<void(Args...)> func) {
+    // Create wrapper from typed callback function returning void or
+    // CallbackStatus
+    template<typename... Args, typename R>
+    static CallbackWrapper create(std::function<R(Args...)> func) {
+        static_assert(std::is_void_v<R> || std::is_same_v<R, CallbackStatus>,
+                      "invoke callbacks return void or kiwi::invoke::CallbackStatus");
         CallbackWrapper wrapper;
 
         // Calculate total argument size
@@ -34,14 +47,19 @@ public:
         wrapper.executor_ = [func](const uint8_t* data, size_t bytes) {
             (void)bytes;  // Unused: size validated by caller
             auto args = ArgumentSerializer<Args...>::deserialize(data);
-            std::apply(func, args);
+            if constexpr (std::is_void_v<R>) {
+                std::apply(func, args);
+                return CallbackStatus::Done;
+            } else {
+                return std::apply(func, args);
+            }
         };
 
         return wrapper;
     }
 
     // Execute callback with serialized argument data
-    void execute(const uint8_t* arg_data, size_t arg_bytes) const {
+    CallbackStatus execute(const uint8_t* arg_data, size_t arg_bytes) const {
         if (arg_bytes != expected_arg_bytes_) {
             throw std::runtime_error(
                 "Argument size mismatch: expected " +
@@ -50,7 +68,7 @@ public:
                 std::to_string(arg_bytes)
             );
         }
-        executor_(arg_data, arg_bytes);
+        return executor_(arg_data, arg_bytes);
     }
 
     // Get expected argument size in bytes
@@ -59,7 +77,7 @@ public:
     }
 
 private:
-    std::function<void(const uint8_t*, size_t)> executor_;
+    std::function<CallbackStatus(const uint8_t*, size_t)> executor_;
     size_t expected_arg_bytes_;
 };
 

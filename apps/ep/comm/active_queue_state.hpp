@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <stdexcept>
@@ -67,23 +68,20 @@ private:
 // commit if the request generation has not changed while it drained them.
 class proxy_active_queue_state_t {
 public:
-    explicit proxy_active_queue_state_t(int initial_active_count = 1)
-        : polling_count_(initial_active_count),
-          shrinking_to_(initial_active_count) {}
+    explicit proxy_active_queue_state_t(int provisioned_count)
+        : provisioned_count_(provisioned_count),
+          polling_count_(provisioned_count),
+          shrinking_to_(provisioned_count) {}
 
     void observe(active_queue_request_t::snapshot_t request) {
-        if (request.active_count >= polling_count_) {
-            polling_count_ = request.active_count;
-            shrinking_to_ = polling_count_;
-            shrink_generation_ = request.generation;
-            return;
+        // A skipped generation may have activated more queues; poll them all
+        // until they drain.
+        if (request.generation - generation_ > 1) {
+            polling_count_ = provisioned_count_;
         }
-
-        if (request.generation != shrink_generation_
-            || request.active_count != shrinking_to_) {
-            shrinking_to_ = request.active_count;
-            shrink_generation_ = request.generation;
-        }
+        polling_count_ = std::max(polling_count_, request.active_count);
+        shrinking_to_ = request.active_count;
+        generation_ = request.generation;
     }
 
     int polling_count() const { return polling_count_; }
@@ -99,7 +97,7 @@ public:
     }
 
     void complete_shrink_if_current(uint32_t latest_generation) {
-        if (latest_generation != shrink_generation_) {
+        if (latest_generation != generation_) {
             return;
         }
 
@@ -107,9 +105,10 @@ public:
     }
 
 private:
+    int provisioned_count_;
     int polling_count_;
     int shrinking_to_;
-    uint32_t shrink_generation_ = 0;
+    uint32_t generation_ = 0;
 };
 
 // Radix-fold endpoint ownership:

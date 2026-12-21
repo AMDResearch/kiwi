@@ -26,6 +26,8 @@ constexpr runtime_tuning_rule_t kRules[] = {
     {16, 16, 32, rcomp_backend_t::HYBRID},
     {16, 32, 32, rcomp_backend_t::HYBRID},
     {16, 64, 64, rcomp_backend_t::HYBRID},
+    {16, 128, 64, rcomp_backend_t::HYBRID},
+    {16, 256, 128, rcomp_backend_t::HYBRID},
 
     {32, 1, 12, rcomp_backend_t::RDMA_ONLY},
     {32, 2, 20, rcomp_backend_t::RDMA_ONLY},

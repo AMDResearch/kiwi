@@ -3,6 +3,7 @@
 
 #include "ep_config.hpp"
 #include "comm/active_queue_state.hpp"
+#include "comm/proxy_network.hip.hpp"
 
 #include <array>
 #include <cstdio>
@@ -29,6 +30,42 @@ void require_impl(bool condition, const char* expression,
 
 #define REQUIRE(condition) \
     require_impl((condition), #condition, __FILE__, __LINE__)
+
+namespace {
+
+// A newer phase is refused, reserving nothing, until the other phase drains;
+// older and admitted phases pass at once.
+void test_send_fence_try_reserve() {
+    using namespace kiwi::ep::internal;
+    send_fence_t fence;
+    fence.reset(1);
+    tl_send_fence = &fence;
+    tl_proxy_thread_idx = 0;
+    void* tag = nullptr;
+    auto& dispatch = fence.outstanding(0, send_phase_t::DISPATCH);
+    auto& combine = fence.outstanding(0, send_phase_t::COMBINE);
+
+    REQUIRE(proxy_network_fence_try_reserve(send_phase_t::DISPATCH, 1, 4, &tag));
+    REQUIRE(tag != nullptr && dispatch.load() == 4 && fence.admitted().load() == 2);
+    REQUIRE(!proxy_network_fence_try_reserve(send_phase_t::COMBINE, 1, 2, &tag));
+    REQUIRE(combine.load() == 0 && fence.admitted().load() == 2);
+    REQUIRE(proxy_network_fence_try_reserve(send_phase_t::COMBINE, 0, 2, &tag));
+    REQUIRE(combine.load() == 2 && fence.admitted().load() == 2);
+    REQUIRE(!proxy_network_fence_try_reserve(send_phase_t::DISPATCH, 2, 2, &tag));
+    combine.store(0);
+    dispatch.store(0);
+    REQUIRE(proxy_network_fence_try_reserve(send_phase_t::COMBINE, 1, 2, &tag));
+    REQUIRE(fence.admitted().load() == 3);
+    REQUIRE(proxy_network_fence_try_reserve(send_phase_t::DISPATCH, 1, 2, &tag));
+    REQUIRE(dispatch.load() == 2 && fence.admitted().load() == 3);
+
+    tl_send_fence = nullptr;
+    REQUIRE(proxy_network_fence_try_reserve(send_phase_t::COMBINE, 9, 2, &tag));
+    REQUIRE(tag == nullptr);
+    tl_proxy_thread_idx = -1;
+}
+
+} // namespace
 
 int main() {
     using kiwi::ep::recommended_num_blocks;
@@ -112,8 +149,8 @@ int main() {
     require_tuned(1, 64, 12, rcomp_backend_t::RDMA_ONLY);
     REQUIRE(recommended_runtime_defaults(1, 8, "gfx942", "pollara")
                 .rcomp_backend == rcomp_backend_t::RDMA_ONLY);
-    // gfx942/CX7 matches the generic rule at its measured rows; between rows
-    // the next larger row applies.
+    // gfx942/CX7: between rows the next larger row applies; above the last
+    // row the generic rule does.
     REQUIRE(recommended_runtime_defaults(4, 8, "gfx942", "cx7").rcomp_backend
             == rcomp_backend_t::RDMA_ONLY);
     REQUIRE(recommended_runtime_defaults(5, 8, "gfx942", "cx7").rcomp_backend
@@ -121,6 +158,10 @@ int main() {
     REQUIRE(recommended_runtime_defaults(3, 16, "gfx942", "cx7").rcomp_backend
             == rcomp_backend_t::HYBRID);
     REQUIRE(recommended_runtime_defaults(65, 16, "gfx942", "cx7").num_blocks
+            == 64);
+    REQUIRE(recommended_runtime_defaults(129, 16, "gfx942", "cx7").num_blocks
+            == 128);
+    REQUIRE(recommended_runtime_defaults(257, 16, "gfx942", "cx7").num_blocks
             == 256);
     REQUIRE(recommended_runtime_defaults(1, 8, "gfx950", "cx7")
                 .rcomp_backend == rcomp_backend_t::RDMA_ONLY);
@@ -274,6 +315,25 @@ int main() {
     proxy_state.complete_shrink_if_current(second_aba_shrink.generation);
     REQUIRE(proxy_state.polling_count() == 8);
 
+    requests.publish(16);
+    const auto consecutive_growth = requests.load();
+    proxy_state.observe(consecutive_growth);
+    REQUIRE(proxy_state.polling_count() == 16);
+    REQUIRE(!proxy_state.has_retiring_queues());
+
+    // A proxy that missed the request for 32 polls every provisioned queue
+    // until they drain.
+    requests.publish(32);
+    requests.publish(16);
+    const auto skipped_growth = requests.load();
+    proxy_state.observe(skipped_growth);
+    REQUIRE(proxy_state.polling_count() == 64);
+    REQUIRE(proxy_state.is_retiring_queue(16));
+    REQUIRE(proxy_state.is_retiring_queue(63));
+    REQUIRE(!proxy_state.is_retiring_queue(15));
+    proxy_state.complete_shrink_if_current(skipped_growth.generation);
+    REQUIRE(proxy_state.polling_count() == 16);
+
     bool rejected_nonpositive_proxy_count = false;
     try {
         (void)kiwi::ep::internal::proxy_queue_owner(0, 0);
@@ -345,6 +405,8 @@ int main() {
     for (int count : endpoint_counts) {
         REQUIRE(count == 48);
     }
+
+    test_send_fence_try_reserve();
 
     std::puts("test_ep_block_count: PASSED");
     return 0;

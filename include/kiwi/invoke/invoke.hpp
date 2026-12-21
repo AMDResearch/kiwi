@@ -72,11 +72,12 @@ public:
 
     // Register callback (CPU-side) - global across all endpoints
     // Returns callback ID (0-255)
+    // func returns void or CallbackStatus.
     // Each invoke is one queue message of the arguments' size, so every
     // endpoint ring must hold message_lines(argument bytes) lines; throws
     // std::invalid_argument if it cannot (the push would trap on the device).
-    template<typename... Args>
-    uint8_t register_callback(std::function<void(Args...)> func) {
+    template<typename... Args, typename R>
+    uint8_t register_callback(std::function<R(Args...)> func) {
         constexpr size_t arg_bytes = internal::ArgumentSerializer<Args...>::total_bytes;
         static_assert(arg_bytes <= kiwi::queue::kMaxMessageBytes,
                       "callback arguments exceed kiwi::queue::kMaxMessageBytes");
@@ -103,6 +104,19 @@ public:
             );
         }
         return endpoints_[endpoint_id]->progress(max_callbacks);
+    }
+
+    // True while a callback that returned Retry waits on this endpoint; its
+    // next progress() re-runs it even if the queue looks empty. Call it only
+    // from this endpoint's progress() caller.
+    bool has_pending(size_t endpoint_id) const {
+        if (endpoint_id >= endpoints_.size()) {
+            throw std::out_of_range(
+                "Invalid endpoint_id: " + std::to_string(endpoint_id) +
+                " (num_endpoints: " + std::to_string(endpoints_.size()) + ")"
+            );
+        }
+        return endpoints_[endpoint_id]->has_pending();
     }
 
     // Get number of endpoints

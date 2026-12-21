@@ -56,14 +56,6 @@ __device__ inline size_t combine_put_bytes(const ep_gcontext_t& gctx)
 #endif
 }
 
-__device__ inline uint8_t* dispatch_payload_readiness_flag(
-        const ep_gcontext_t& gctx,
-        int source_rank, int source_local_slot) {
-    return gctx.dispatch_readiness_flags()
-         + gctx.payload_readiness_flag_index(
-               source_rank, source_local_slot);
-}
-
 __device__ inline uint8_t* combine_payload_readiness_flag(
         const ep_gcontext_t& gctx,
         int producer_rank, int source_local_slot) {
@@ -233,12 +225,9 @@ __device__ inline void reduce_float4_token(
                                                         token);
                 const float* hidden_data = reinterpret_cast<const float*>(
                     gctx.combine_layout.slot.hidden(slot_ptr)) + range_begin;
-                const bool remote_slot = valid_producer_rank[u] != gctx.rank_me;
                 if (is_aligned_16(hidden_data)) {
-                    uint4 raw = remote_slot
-                        ? ep_load<true>(
-                              reinterpret_cast<const uint4*>(hidden_data) + vi)
-                        : reinterpret_cast<const uint4*>(hidden_data)[vi];
+                    uint4 raw = ep_load<true>(
+                        reinterpret_cast<const uint4*>(hidden_data) + vi);
                     const float4 v = *reinterpret_cast<const float4*>(&raw);
                     acc.x += v.x;
                     acc.y += v.y;
@@ -246,10 +235,10 @@ __device__ inline void reduce_float4_token(
                     acc.w += v.w;
                 } else {
                     const int d = vi * 4;
-                    acc.x += remote_slot ? ep_load<true>(&hidden_data[d + 0]) : hidden_data[d + 0];
-                    acc.y += remote_slot ? ep_load<true>(&hidden_data[d + 1]) : hidden_data[d + 1];
-                    acc.z += remote_slot ? ep_load<true>(&hidden_data[d + 2]) : hidden_data[d + 2];
-                    acc.w += remote_slot ? ep_load<true>(&hidden_data[d + 3]) : hidden_data[d + 3];
+                    acc.x += ep_load<true>(&hidden_data[d + 0]);
+                    acc.y += ep_load<true>(&hidden_data[d + 1]);
+                    acc.z += ep_load<true>(&hidden_data[d + 2]);
+                    acc.w += ep_load<true>(&hidden_data[d + 3]);
                 }
             }
             out4[vi] = acc;
@@ -263,9 +252,7 @@ __device__ inline void reduce_float4_token(
                                                         token);
                 const float* hidden_data = reinterpret_cast<const float*>(
                     gctx.combine_layout.slot.hidden(slot_ptr));
-                acc += (valid_producer_rank[u] != gctx.rank_me)
-                    ? ep_load<true>(&hidden_data[d])
-                    : hidden_data[d];
+                acc += ep_load<true>(&hidden_data[d]);
             }
             out[d] = acc;
         }
@@ -307,11 +294,8 @@ __device__ inline void reduce_bf16x8_token(
                         gctx.combine_layout.slot.hidden(slot_ptr))
                     + range_begin;
                 if (is_aligned_16(hidden_data)) {
-                    const bool remote_slot = valid_producer_rank[u] != gctx.rank_me;
-                    uint4 raw = remote_slot
-                        ? ep_load<true>(
-                              reinterpret_cast<const uint4*>(hidden_data) + vi)
-                        : reinterpret_cast<const uint4*>(hidden_data)[vi];
+                    uint4 raw = ep_load<true>(
+                        reinterpret_cast<const uint4*>(hidden_data) + vi);
                     const hip_bfloat16* vals =
                         reinterpret_cast<const hip_bfloat16*>(&raw);
                     #pragma unroll
@@ -323,9 +307,7 @@ __device__ inline void reduce_bf16x8_token(
                     #pragma unroll
                     for (int i = 0; i < 8; i++) {
                         acc[i] += static_cast<float>(
-                            (valid_producer_rank[u] != gctx.rank_me)
-                            ? ep_load<true>(&hidden_data[d + i])
-                            : hidden_data[d + i]);
+                            ep_load<true>(&hidden_data[d + i]));
                     }
                 }
             }
@@ -347,9 +329,7 @@ __device__ inline void reduce_bf16x8_token(
                     reinterpret_cast<const hip_bfloat16*>(
                         gctx.combine_layout.slot.hidden(slot_ptr));
                 acc += static_cast<float>(
-                    (valid_producer_rank[u] != gctx.rank_me)
-                    ? ep_load<true>(&hidden_data[d])
-                    : hidden_data[d]);
+                    ep_load<true>(&hidden_data[d]));
             }
             out16[d] = hip_bfloat16(acc);
         }
@@ -393,11 +373,8 @@ __device__ inline void reduce_fp8x16_token(
                         gctx.combine_layout.slot.hidden(slot_ptr))
                     + range_begin;
                 if (is_aligned_16(hidden_data)) {
-                    const bool remote_slot = valid_producer_rank[u] != gctx.rank_me;
-                    const uint4 raw = remote_slot
-                        ? ep_load<true>(
-                              reinterpret_cast<const uint4*>(hidden_data) + vi)
-                        : reinterpret_cast<const uint4*>(hidden_data)[vi];
+                    const uint4 raw = ep_load<true>(
+                        reinterpret_cast<const uint4*>(hidden_data) + vi);
                     const uint8_t* vals =
                         reinterpret_cast<const uint8_t*>(&raw);
                     #pragma unroll
@@ -409,9 +386,7 @@ __device__ inline void reduce_fp8x16_token(
                     #pragma unroll
                     for (int i = 0; i < 16; i++) {
                         const uint8_t raw =
-                            (valid_producer_rank[u] != gctx.rank_me)
-                            ? ep_load<true>(&hidden_data[d + i])
-                            : hidden_data[d + i];
+                            ep_load<true>(&hidden_data[d + i]);
                         acc[i] += fp8_e4m3_fnuz_to_float(raw);
                     }
                 }
@@ -433,9 +408,7 @@ __device__ inline void reduce_fp8x16_token(
                 const uint8_t* hidden_data =
                     reinterpret_cast<const uint8_t*>(
                         gctx.combine_layout.slot.hidden(slot_ptr));
-                const uint8_t raw = (valid_producer_rank[u] != gctx.rank_me)
-                    ? ep_load<true>(&hidden_data[d])
-                    : hidden_data[d];
+                const uint8_t raw = ep_load<true>(&hidden_data[d]);
                 acc += fp8_e4m3_fnuz_to_float(raw);
             }
             out8[d] = float_to_fp8_e4m3_fnuz(acc);
@@ -484,11 +457,8 @@ __device__ inline void reduce_fp4x16_token(
                         gctx.combine_layout.slot.hidden(slot_ptr))
                     + range_begin;
                 if (is_aligned_16(hidden_data)) {
-                    const bool remote_slot = valid_producer_rank[u] != gctx.rank_me;
-                    const uint4 raw = remote_slot
-                        ? ep_load<true>(
-                              reinterpret_cast<const uint4*>(hidden_data) + vi)
-                        : reinterpret_cast<const uint4*>(hidden_data)[vi];
+                    const uint4 raw = ep_load<true>(
+                        reinterpret_cast<const uint4*>(hidden_data) + vi);
                     const uint8_t* vals =
                         reinterpret_cast<const uint8_t*>(&raw);
                     #pragma unroll
@@ -502,9 +472,7 @@ __device__ inline void reduce_fp4x16_token(
                     #pragma unroll
                     for (int i = 0; i < 16; i++) {
                         const uint8_t packed =
-                            (valid_producer_rank[u] != gctx.rank_me)
-                            ? ep_load<true>(&hidden_data[d + i])
-                            : hidden_data[d + i];
+                            ep_load<true>(&hidden_data[d + i]);
                         lo_acc[i] += fp4_e2m1fn_to_float(packed & 0x0f);
                         hi_acc[i] += fp4_e2m1fn_to_float(
                             (packed >> 4) & 0x0f);
@@ -531,9 +499,7 @@ __device__ inline void reduce_fp4x16_token(
                 const uint8_t* hidden_data =
                     reinterpret_cast<const uint8_t*>(
                         gctx.combine_layout.slot.hidden(slot_ptr));
-                const uint8_t packed = (valid_producer_rank[u] != gctx.rank_me)
-                    ? ep_load<true>(&hidden_data[d])
-                    : hidden_data[d];
+                const uint8_t packed = ep_load<true>(&hidden_data[d]);
                 lo_acc += fp4_e2m1fn_to_float(packed & 0x0f);
                 hi_acc += fp4_e2m1fn_to_float((packed >> 4) & 0x0f);
             }
@@ -552,6 +518,8 @@ __device__ inline void reduce_fp4x16_token(
 // provisioned_num_blocks * EP_WAVES_PER_BLOCK queues, while each launch selects an
 // active prefix for its communication wavefronts. Accumulation also assigns
 // one output token per wavefront where possible.
+// There is no exit barrier or flag reset: readiness flags match the round
+// epoch, and the next dispatch's count exchange orders slot reuse.
 // ---------------------------------------------------------------------------
 // This template specializes the RCOMP payload backend: RDMA-only or hybrid
 // (IPC for same-host peers and RDMA for remote peers).
@@ -576,7 +544,6 @@ __global__ void combine_kernel(
     const int topk       = gctx.topk;
     const int combine_elem_size = gctx.combine_layout.slot.elem_size;
     const quant_format_t combine_quant_format = gctx.combine_quant_format;
-    const size_t slot_payload_size = gctx.combine_layout.slot.payload_size;
     const int heap_id    = gctx.heap_id;
     const int32_t* recv_counts = device_workspace.dispatch_recv_counts();
 
@@ -589,16 +556,11 @@ __global__ void combine_kernel(
     const int wave_count = kCombineWavesPerBlock;
 
     // Acquire each wave's endpoint once. In block 0 / wave 0 this is endpoint
-    // 0, reused for the active-count control callback and combine barrier.
+    // 0, reused for the active-count control callback.
     const size_t combine_endpoint_id =
         static_cast<size_t>(bid * kCombineWavesPerBlock + wf_in_blk);
     auto combine_handle = gctx.comm.get_handle(combine_endpoint_id);
 
-    // invoke invoke is wave-cooperative. Block 0 / wave 0 publishes the
-    // active endpoint prefix through endpoint 0 before any EP traffic uses it.
-    if (bid == 0 && wf_in_blk == 0) {
-        publish_active_queue_count(gctx, combine_handle);
-    }
 
     __shared__ int s_num_valid[kCombineWavesPerBlock];
     __shared__ int s_valid_producer_rank[kCombineWavesPerBlock][MAX_TOPK_SUPPORTED];
@@ -618,7 +580,11 @@ __global__ void combine_kernel(
         debug_store_meta(debug_time_meta, 10, gctx.combine_hidden_elems);
     }
 
-    ep_barrier_ticket_t combine_pack_barrier{};
+    // Dispatch stored this round's epoch; it tags and matches combine flags.
+    const uint32_t round_epoch = static_cast<uint32_t>(__hip_atomic_load(
+        gctx.protocol_epoch(), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+    const bool send_fence =
+        *device_workspace.round_flags() == EP_COUNT_FENCE_ROUND_BIT;
 
     if (bid == 0 && is_first_wf) {
         if (lane == 0) {
@@ -672,7 +638,6 @@ __global__ void combine_kernel(
         int combine_slot = -1;
         const char* src_hidden = nullptr;
         const float* src_weights = nullptr;
-        bool payload_via_rdma = false;
         bool payload_via_ipc = false;
         char* packed_slot = nullptr;
         size_t combine_hidden_offset = 0;
@@ -726,14 +691,17 @@ __global__ void combine_kernel(
                 ? d_expert_weights
                     + static_cast<size_t>(flat_idx) * topk
                 : recv_weights;
-            payload_via_rdma = src_rank != rank_me;
             if constexpr (UseHybridRcomp) {
                 payload_via_ipc =
                     src_rank != rank_me
                     && gctx.rcomp_peer_uses_ipc(src_rank);
             }
 
-            packed_slot = gctx.combine_staging_slot(flat_idx);
+            // Self rows go straight to the local receive slot and publish a
+            // flag like IPC rows, since other blocks' reduce waves read them.
+            packed_slot = src_rank == rank_me
+                ? gctx.combine_recv_slot(rank_me, combine_slot)
+                : gctx.combine_staging_slot(flat_idx);
             if constexpr (UseHybridRcomp) {
                 if (payload_via_ipc) {
                     packed_slot =
@@ -749,15 +717,8 @@ __global__ void combine_kernel(
                     combine_hidden_copy_bytes,
                     packed_slot, combine_row_comm_owner,
                     lane, EP_WAVE_SIZE);
-            } else if (payload_via_rdma) {
-                combine_pack_slot_part<true>(
-                    gctx, src_hidden, src_weights, topk,
-                    combine_hidden_offset,
-                    combine_hidden_copy_bytes,
-                    packed_slot, combine_row_comm_owner,
-                    lane, EP_WAVE_SIZE);
             } else {
-                combine_pack_slot_part<false>(
+                combine_pack_slot_part<true>(
                     gctx, src_hidden, src_weights, topk,
                     combine_hidden_offset,
                     combine_hidden_copy_bytes,
@@ -769,26 +730,17 @@ __global__ void combine_kernel(
         __syncthreads();
 
         if (valid_flat) {
-            if (payload_via_ipc) {
+            if (payload_via_ipc || src_rank == rank_me) {
                 if (combine_row_comm_owner && lane == 0) {
                     const size_t flag_index =
                         gctx.payload_readiness_flag_index(
                             rank_me, combine_slot);
+                    uint8_t* flags = payload_via_ipc
+                        ? gctx.peer_combine_readiness_flags(src_rank)
+                        : gctx.combine_readiness_flags();
                     payload_readiness_flag_publish(
-                        gctx.peer_combine_readiness_flags(src_rank)
-                        + flag_index);
+                        flags + flag_index, round_epoch);
                 }
-            } else if (src_rank == rank_me) {
-                const int group_thread_idx =
-                    part_in_row * EP_WAVE_SIZE + lane;
-                const int group_thread_count =
-                    pack_waves_per_row * EP_WAVE_SIZE;
-                copy_bytes_block(
-                    packed_slot,
-                    gctx.combine_recv_slot(
-                        rank_me, combine_slot),
-                    slot_payload_size,
-                    group_thread_idx, group_thread_count);
             } else if (combine_row_comm_owner) {
                 uintptr_t remote_disp =
                     combine_put_remote_disp(
@@ -799,51 +751,16 @@ __global__ void combine_kernel(
                     combine_put_src_ptr(gctx, packed_slot),
                     combine_put_bytes(gctx),
                     remote_disp, gctx.combine_readiness_flags_offset,
-                    combine_slot);
-            }
-
-            if (src_rank != rank_me
-                && combine_row_comm_owner && lane == 0) {
-                payload_readiness_flag_reset(
-                    dispatch_payload_readiness_flag(
-                        gctx, src_rank, local_slot));
+                    combine_slot, round_epoch, send_fence);
             }
         }
     }
 
+    if (bid == 0 && wf_in_blk == 0) {
+        publish_active_queue_count(gctx, combine_handle);
+    }
     if (bid == 0 && threadIdx.x == 0) {
         debug_store_time(debug_time_buf, 2); // block 0 pack/post done
-    }
-
-    // Dispatch readiness resets are raw system-scope VMEM stores.  Drain them
-    // on every block before the local pack barrier lets block 0 publish the
-    // cross-rank pack-release barrier below.
-    __builtin_amdgcn_s_waitcnt(0);
-
-    if (bid == 0 && is_first_wf) {
-        if (lane == 0) {
-            debug_store_time(debug_time_buf, 3); // comm path wait start
-        }
-    }
-
-    grid_barrier_ticket_t local_pack_ticket = grid_barrier_arrive(
-        device_workspace.grid_barrier(), static_cast<uint32_t>(gridDim.x));
-    grid_barrier_wait(device_workspace.grid_barrier(), local_pack_ticket);
-
-    if (bid == 0 && is_first_wf) {
-        combine_pack_barrier =
-            post_barrier(gctx, combine_handle);
-        if (lane == 0) {
-            debug_store_time(
-                debug_time_buf, 4); // combine-exit barrier posted after pack
-        }
-    }
-
-    if (bid == 0 && threadIdx.x == 0) {
-        debug_store_time(debug_time_buf, 5); // all blocks completed local pack
-    }
-    if (bid == 0 && threadIdx.x == 0) {
-        debug_store_time(debug_time_buf, 6); // accumulation start
     }
 
     // =================================================================
@@ -904,17 +821,16 @@ __global__ void combine_kernel(
 
         const int num_valid = valid_token ? s_num_valid[wf_in_blk] : 0;
 
-        // Each reduction wave waits only for the remote rows it will read.
-        // Extra waves assigned to the same token independently establish this
-        // condition before consuming their disjoint hidden ranges.
+        // Each reduction wave waits for the rows it will read, including self
+        // rows packed by other blocks. Extra waves assigned to the same token
+        // independently establish this before consuming their hidden ranges.
         if (valid_token && lane < num_valid) {
             const int producer_rank =
                 s_valid_producer_rank[wf_in_blk][lane];
-            if (producer_rank != rank_me) {
-                payload_readiness_flag_wait(
-                    combine_payload_readiness_flag(
-                        gctx, producer_rank, token));
-            }
+            payload_readiness_flag_wait(
+                combine_payload_readiness_flag(
+                    gctx, producer_rank, token),
+                round_epoch);
         }
         __builtin_amdgcn_wave_barrier();
 
@@ -930,9 +846,7 @@ __global__ void combine_kernel(
                         s_valid_producer_rank[wf_in_blk][u],
                         token);
                     float* wt = gctx.combine_layout.slot.weights(sp);
-                    sum += (s_valid_producer_rank[wf_in_blk][u] != rank_me)
-                        ? ep_load<true>(&wt[kk])
-                        : wt[kk];
+                    sum += ep_load<true>(&wt[kk]);
                 }
                 d_output_weights[static_cast<size_t>(token) * topk + kk] =
                     sum;
@@ -978,57 +892,7 @@ __global__ void combine_kernel(
 
     }
     if (bid == 0 && threadIdx.x == 0) {
-        debug_store_time(debug_time_buf, 7); // block 0 accumulation done
-    }
-
-    // =================================================================
-    // Phase 5: every block arrives only after its local accumulation and rcomp
-    // combine-flag resets are complete.  Rcomp posted its cross-rank
-    // pack-release barrier immediately after all local combine packing, when
-    // dispatch payload slots had been consumed and their readiness flags reset.
-    // Waiting on that ticket here lets its cross-rank latency overlap local
-    // accumulation while still preventing the next dispatch until every rank
-    // has released its previous dispatch payload slots.
-    // =================================================================
-    grid_barrier_ticket_t final_ticket = grid_barrier_arrive(
-        device_workspace.grid_barrier(), static_cast<uint32_t>(gridDim.x));
-
-    if (bid == 0) {
-        grid_barrier_wait(device_workspace.grid_barrier(), final_ticket);
-        // Token parts may span blocks, so no block-local owner can safely
-        // release a readiness flag. Reuse the existing final grid rendezvous:
-        // once it completes, block 0 can reset every consumed remote slot
-        // without adding another grid synchronization.
-        for (int entry = threadIdx.x;
-             entry < num_tokens * topk;
-             entry += blockDim.x) {
-            const int token = entry / topk;
-            const int k = entry - token * topk;
-            const int producer_rank =
-                gctx.token_to_producer_rank(token, k);
-            if (producer_rank >= 0
-                && producer_rank < world_size
-                && producer_rank != rank_me) {
-                payload_readiness_flag_reset(
-                    combine_payload_readiness_flag(
-                        gctx, producer_rank, token));
-            }
-        }
-        __builtin_amdgcn_s_waitcnt(0);
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            debug_store_time(debug_time_buf, 8); // all local blocks done
-        }
-        if (is_first_wf) {
-            if (lane == 0) {
-                debug_store_time(
-                    debug_time_buf, 9); // wait for combine-exit barrier
-            }
-            wait_barrier(gctx, combine_pack_barrier);
-            if (lane == 0) {
-                debug_store_time(debug_time_buf, 10); // rcomp exit barrier complete
-            }
-        }
+        debug_store_time(debug_time_buf, 3); // block 0 accumulation done
     }
 }
 

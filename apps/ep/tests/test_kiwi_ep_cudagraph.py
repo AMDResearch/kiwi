@@ -167,6 +167,7 @@ def main() -> int:
             ).transpose(0, 1),
             "must be contiguous",
         ),
+        (tokens, "must not overlap input"),
     ):
         assert_combine_rejected(op, tokens, indices, invalid_output, expected)
 

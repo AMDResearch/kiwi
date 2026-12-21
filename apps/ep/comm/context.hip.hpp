@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -36,6 +37,49 @@ public:
 inline thread_local lci::device_t tl_device;
 inline thread_local int tl_device_idx = -1;
 inline thread_local int tl_proxy_thread_idx = -1;
+
+// Per-phase send fence across all proxy threads of this rank, for payload
+// WRITEs whose descriptor sets send_fence (see EP_SEND_FENCE_MIN_PEER_BYTES).
+// The first fenced WRITE of a newer phase waits until the other phase's posted
+// fenced WRITEs, on any proxy QP, have their local send completions. Best
+// effort: older-phase stragglers post at once. KIWI_EP_SEND_FENCE=0 disables
+// it. Dispatch payloads use the multicast callback and combine payloads the
+// single-put callback, so the callback type identifies the phase. Control
+// WRITEs (count all-to-all) bypass the fence.
+enum class send_phase_t : uint32_t { DISPATCH = 0, COMBINE = 1 };
+
+class send_fence_t {
+public:
+    // num_threads == 0 disables the fence.
+    void reset(int num_threads);
+    bool enabled() const { return num_threads_ != 0; }
+
+    // The newest phase admitted, as 2 * round epoch + phase.
+    std::atomic<uint32_t>& admitted() { return admitted_; }
+    std::atomic<uint64_t>& outstanding(int thread, send_phase_t phase) {
+        const size_t index =
+            static_cast<size_t>(thread) * 2 + static_cast<size_t>(phase);
+        return counters_[index].value;
+    }
+    bool drained(send_phase_t phase) {
+        for (int t = 0; t < num_threads_; ++t) {
+            if (outstanding(t, phase).load() != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    struct alignas(64) padded_counter_t {
+        std::atomic<uint64_t> value{0};
+    };
+    int num_threads_ = 0;
+    alignas(64) std::atomic<uint32_t> admitted_{0};
+    std::unique_ptr<padded_counter_t[]> counters_;
+};
+
+inline thread_local send_fence_t* tl_send_fence = nullptr;
 
 struct ep_heap_device_entry_t {
     lci::mr_t mr;
@@ -71,10 +115,12 @@ public:
     void join_proxy_threads();
     void publish_active_queue_count(int active_count);
 
+    // cb returns void or kiwi::invoke::CallbackStatus.
     template <typename Desc, typename Fn>
     uint8_t register_callback(Fn&& cb) {
+        using result_t = std::invoke_result_t<Fn&, Desc>;
         return gc_context_->register_callback(
-            std::function<void(Desc)>(std::forward<Fn>(cb)));
+            std::function<result_t(Desc)>(std::forward<Fn>(cb)));
     }
 
     lci::device_t get_device(int index = 0) const { return devices_[index]; }
@@ -102,6 +148,8 @@ private:
     std::vector<std::thread> proxy_threads_;
     std::atomic<bool> stop_proxy_threads_{false};
     internal::active_queue_request_t active_queue_request_;
+    bool send_fence_enabled_ = false;
+    internal::send_fence_t send_fence_;
 
 };
 

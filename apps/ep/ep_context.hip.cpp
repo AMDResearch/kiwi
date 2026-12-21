@@ -97,6 +97,12 @@ ep_context_t::ep_context_t(const config_t& cfg)
         abort();
     }
     assert(cfg_.topk <= MAX_TOPK_SUPPORTED);
+    if (cfg_.world_size > EP_MAX_WORLD_SIZE) {
+        fprintf(stderr,
+                "kiwi::ep::ep_context_t: world_size=%d exceeds EP_MAX_WORLD_SIZE=%d\n",
+                cfg_.world_size, EP_MAX_WORLD_SIZE);
+        abort();
+    }
     if (cfg_.queue_capacity <= 0 ||
         (cfg_.queue_capacity & (cfg_.queue_capacity - 1)) != 0) {
         throw std::invalid_argument(
@@ -487,6 +493,10 @@ ep_context_t::ep_context_t(const config_t& cfg)
 }
 
 ep_context_t::~ep_context_t() {
+    // Peers read this rank's heap until their own EP work finishes.
+    (void)hipDeviceSynchronize();
+    join_proxy_threads();
+    lci::barrier_x().device(comm_ctx_->get_setup_device())();
     all2all_.reset();
     if (comm_ctx_ && heap_id_ >= 0) {
         comm_ctx_->deregister_symmetric(heap_id_);
@@ -626,8 +636,7 @@ void ep_context_t::reset(hipStream_t stream) {
     ep_device_workspace_t workspace = device_workspace();
     // protocol_epoch persists in the symmetric heap. reset() is allowed only
     // with no EP traffic in flight, so realign the barrier completion counter
-    // after clearing resettable workspace. This also closes debug-only
-    // dispatch replays that intentionally omit combine.
+    // after clearing resettable workspace.
     HIP_CHECK(hipMemcpyAsync(
         workspace.barrier_counter(),
         d_heap_buf_ + cfg_.protocol_epoch_offset(),
@@ -641,14 +650,9 @@ void ep_context_t::reset(hipStream_t stream) {
                              cfg_.max_slots() * sizeof(int32_t), stream));
     HIP_CHECK(hipMemsetAsync(workspace.recv_local_slot_map(), 0xFF,
                              cfg_.max_slots() * sizeof(int32_t), stream));
-    HIP_CHECK(hipMemsetAsync(
-        d_heap_buf_ + cfg_.dispatch_readiness_flags_offset(), 0,
-        cfg_.payload_readiness_flag_count() * KIWI_EP_READINESS_FLAG_STRIDE,
-        stream));
-    HIP_CHECK(hipMemsetAsync(
-        d_heap_buf_ + cfg_.combine_readiness_flags_offset(), 0,
-        cfg_.payload_readiness_flag_count() * KIWI_EP_READINESS_FLAG_STRIDE,
-        stream));
+    // Readiness flags are left alone: they hold past round epochs, which never
+    // match a later round, and clearing them could erase a faster peer's
+    // first-round flag.
 }
 
 void ep_all2all_callback(internal::ep_cmd_desc_all2all_t desc) {
