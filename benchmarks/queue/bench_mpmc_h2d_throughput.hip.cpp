@@ -43,19 +43,19 @@ static void pin_thread_to_core(int core_id) {
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
 }
 
-// GPU consumer kernel: each block pops msgs_per_block messages.
+// Give one extra message to each of the first blocks when the split is uneven.
 // Launch one full wavefront per block.
 template<bool Batched>
 __global__ void mpmc_h2d_consumer_kernel(MPMCH2DQueue::DeviceHandle queue,
-                                          int msgs_per_block,
-                                          int* block_pop_counts) {
+                                         int msgs_per_block, int extra_msgs,
+                                         int* block_pop_counts) {
     int block_id = blockIdx.x;
     if (__lane_id() == 0) {
         block_pop_counts[block_id] = 0;
     }
 
     uint8_t buf[56] = {};
-    int remaining = msgs_per_block;
+    unsigned remaining = msgs_per_block + (block_id < extra_msgs);
     while (remaining > 0) {
         unsigned count;
         if constexpr (Batched) {
@@ -74,14 +74,14 @@ __global__ void mpmc_h2d_consumer_kernel(MPMCH2DQueue::DeviceHandle queue,
 
 // CPU producer: pushes msgs_per_thread messages as fast as possible
 static void producer_thread_fn(MPMCH2DQueue* queue, int tid,
-                                int msgs_per_thread, bool pin_cpu,
-                                std::atomic<int>& thread_pushed) {
+                               int first_message, int msgs_per_thread, bool pin_cpu,
+                               std::atomic<int>& thread_pushed) {
     if (pin_cpu) pin_thread_to_core(tid);
 
     uint8_t buf[56] = {};
     int pushed = 0;
     for (int i = 0; i < msgs_per_thread; ++i) {
-        uint32_t val = static_cast<uint32_t>(tid * msgs_per_thread + i);
+        uint32_t val = static_cast<uint32_t>(first_message + i);
         std::memcpy(buf, &val, sizeof(val));
         while (!queue->push(buf)) {
             __builtin_ia32_pause();
@@ -92,24 +92,11 @@ static void producer_thread_fn(MPMCH2DQueue* queue, int tid,
 }
 
 void benchmark_throughput(const ExperimentParams& params) {
-    int msgs_per_thread = params.num_messages / params.num_cpu_threads;
-    int msgs_per_block = params.num_messages / params.num_gpu_blocks;
-    int total_messages = msgs_per_thread * params.num_cpu_threads;
-    // Ensure GPU consumes the same total
-    int total_gpu = msgs_per_block * params.num_gpu_blocks;
-    if (total_gpu != total_messages) {
-        // Adjust msgs_per_block to match
-        msgs_per_block = total_messages / params.num_gpu_blocks;
-        total_gpu = msgs_per_block * params.num_gpu_blocks;
-        // Distribute remainder to block 0 if needed — for simplicity, require divisibility
-        if (total_gpu != total_messages) {
-            std::cerr << "Warning: total messages (" << total_messages
-                      << ") not evenly divisible by GPU blocks (" << params.num_gpu_blocks
-                      << "). Using " << total_gpu << " messages.\n";
-            total_messages = total_gpu;
-            msgs_per_thread = total_messages / params.num_cpu_threads;
-        }
-    }
+    const int total_messages = params.num_messages;
+    const int msgs_per_block = total_messages / params.num_gpu_blocks;
+    const int extra_blocks = total_messages % params.num_gpu_blocks;
+    const int msgs_per_thread = total_messages / params.num_cpu_threads;
+    const int extra_threads = total_messages % params.num_cpu_threads;
 
     auto queue = std::make_unique<MPMCH2DQueue>(params.queue_capacity);
 
@@ -123,11 +110,12 @@ void benchmark_throughput(const ExperimentParams& params) {
 
     if (params.batch) {
         mpmc_h2d_consumer_kernel<true><<<params.num_gpu_blocks, wavefront_size()>>>(
-            queue->device_handle(), msgs_per_block, block_pop_counts_dev);
+            queue->device_handle(), msgs_per_block, extra_blocks, block_pop_counts_dev);
     } else {
         mpmc_h2d_consumer_kernel<false><<<params.num_gpu_blocks, wavefront_size()>>>(
-            queue->device_handle(), msgs_per_block, block_pop_counts_dev);
+            queue->device_handle(), msgs_per_block, extra_blocks, block_pop_counts_dev);
     }
+    KIWI_HIP_CHECK(hipGetLastError());
 
     // Launch CPU producer threads
     std::vector<std::atomic<int>> per_thread(params.num_cpu_threads);
@@ -135,9 +123,10 @@ void benchmark_throughput(const ExperimentParams& params) {
 
     std::vector<std::thread> producers;
     for (int t = 0; t < params.num_cpu_threads; ++t) {
-        producers.emplace_back(producer_thread_fn, queue.get(), t,
-                               msgs_per_thread, params.pin_cpu,
-                               std::ref(per_thread[t]));
+        const int first_message = t * msgs_per_thread + std::min(t, extra_threads);
+        const int count = msgs_per_thread + (t < extra_threads);
+        producers.emplace_back(producer_thread_fn, queue.get(), t, first_message, count,
+                               params.pin_cpu, std::ref(per_thread[t]));
     }
 
     // Wait for all producers and GPU consumer to finish
