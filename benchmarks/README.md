@@ -170,6 +170,7 @@ Common options:
 - `-m,--messages INT` — total messages, default `1000000`.
 - `-t,--cpu-threads INT` — CPU producer threads, default `1`.
 - `-g,--gpu-blocks INT` — GPU consumer blocks/wavefronts, default `1`.
+- `--batch` — claim up to four published messages per wave at a time. By default, each pop claims one message.
 - `-p,--pin-cpu` — pin CPU producer threads to cores.
 - `-v,--verbose` — per-thread/block breakdown.
 

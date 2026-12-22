@@ -344,6 +344,26 @@ Each queue slot is a 64-byte wave-slot represented as 8 `uint64_t` lanes:
 - Lanes 0-6 provide 56 bytes of payload.
 - Lane 7 is control metadata: SPSC queues use an epoch and MPMC queues use a sequence number.
 
+For MPMC, `handle.pop(buf)` claims one message. A consumer that can process
+several messages at once can call `handle.pop_batch(limit)`. The returned
+batch owns up to four consecutive messages. All lanes in the wave must use
+the same limit and copy each message together. The batch lives in the
+consumer wave and stays valid after the queue reuses its slots.
+
+```cpp
+auto batch = handle.pop_batch(remaining);
+for (unsigned i = 0; i < batch.count; ++i) {
+    uint8_t buf[56];
+    batch.copy(i, buf);
+    // Process buf before the next iteration.
+}
+remaining -= batch.count;
+```
+
+An empty batch has a count of zero. Pass the number of messages still needed
+to avoid claiming beyond the consumer's quota. Call
+`handle.flush_consumer_index()` before the wave returns.
+
 ## Examples
 
 Build examples with `KIWI_BUILD_EXAMPLES=ON` and run them from the build tree:

@@ -21,6 +21,8 @@
 #include <kiwi/queue/queue.hpp>
 #include <kiwi/queue/error.hpp>
 #include <gtest/gtest.h>
+#include <cstddef>
+#include <type_traits>
 #include <hip/hip_runtime.h>
 #include <vector>
 #include <thread>
@@ -31,6 +33,13 @@
 #include <atomic>
 
 using namespace kiwi::queue;
+
+// The same handle crosses the host library and kernel argument boundary.
+using MpmcHandle = MPMCH2DQueue::DeviceHandle;
+static_assert(std::is_trivially_copyable_v<MpmcHandle>);
+static_assert(std::is_standard_layout_v<MpmcHandle>);
+static_assert(sizeof(MpmcHandle) == 72);
+static_assert(offsetof(MpmcHandle, pops_since_notify) == 64);
 
 // ---------------------------------------------------------------------------
 // Consumer kernels (GPU pops)
@@ -603,6 +612,9 @@ TEST(MpmcH2dConcurrentTest, QueueEmpty) {
 
 struct TryPopResult {
     uint64_t payload[7];
+    uint64_t batch[MPMCH2DQueue::Batch::capacity][7];
+    unsigned count;
+    unsigned allow_copy;
     bool popped;
     MPMCH2DQueue::DeviceHandle handle;
 };
@@ -649,6 +661,107 @@ protected:
         return status == hipSuccess && !result->popped;
     }
 };
+
+__global__ void try_batch(MpmcHandle handle, unsigned limit, TryPopResult* result,
+                          bool wait_for_refill) {
+    result += blockIdx.x;
+    const auto batch = handle.pop_batch(limit);
+    if (wait_for_refill) {
+        while (!__hip_atomic_load(&result->allow_copy, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) {}
+    }
+    for (unsigned i = 0; i < batch.count; ++i) {
+        uint64_t payload[7];
+        batch.copy(i, payload);
+        if (__lane_id() == 0) __builtin_memcpy(result->batch[i], payload, sizeof(payload));
+    }
+    handle.flush_consumer_index();
+    if (__lane_id() == 0) {
+        result->count = batch.count;
+        result->handle = handle;
+    }
+}
+
+TEST_F(MpmcH2dTryPopTest, BatchesRespectLimitsAndWrapWithStaleHandles) {
+    MPMCH2DQueue queue(4, /*notify_interval=*/2);
+    uint64_t messages[7][7];
+    for (unsigned i = 0; i < 7; ++i) {
+        for (unsigned w = 0; w < 7; ++w) messages[i][w] = (uint64_t{i + 1} << 40) | w;
+    }
+    for (unsigned i = 0; i < 4; ++i) ASSERT_TRUE(queue.push(messages[i]));
+    const auto stale = queue.device_handle();
+    auto pop_batch = [&](MpmcHandle handle, unsigned limit) {
+        try_batch<<<1, wavefront_size()>>>(handle, limit, result, false);
+        KIWI_HIP_CHECK(hipGetLastError());
+        KIWI_HIP_CHECK(hipDeviceSynchronize());
+    };
+    pop_batch(stale, 0);
+    ASSERT_EQ(result->count, 0u);
+
+    // Hold the batch in registers until the CPU has overwritten all three
+    // recycled slots. Check the threshold notification before the final flush.
+    result->allow_copy = 0;
+    try_batch<<<1, wavefront_size()>>>(stale, 3, result, true);
+    KIWI_HIP_CHECK(hipGetLastError());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    unsigned next = 4;
+    uint64_t progress = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (next < 7 && queue.push(messages[next])) ++next;
+        progress = __atomic_load_n(stale.consumer_progress_host, __ATOMIC_RELAXED);
+        if (next == 7 && progress == 3) break;
+        std::this_thread::yield();
+    }
+    // Always release the wave, including on timeout, before asserting.
+    __atomic_store_n(&result->allow_copy, 1u, __ATOMIC_RELEASE);
+    KIWI_HIP_CHECK(hipDeviceSynchronize());
+    ASSERT_EQ(next, 7u);
+    EXPECT_EQ(progress, 3u);
+    ASSERT_EQ(result->count, 3u);
+    ASSERT_EQ(std::memcmp(result->batch, messages, 3 * sizeof(messages[0])), 0);
+
+    // Recover from a stale cursor at position 3, where the next four
+    // published messages straddle the physical ring boundary.
+    pop_batch(stale, 8);
+    ASSERT_EQ(result->count, 4u);
+    ASSERT_EQ(std::memcmp(result->batch, messages + 3, 4 * sizeof(messages[0])), 0);
+    ASSERT_EQ(result->handle.consumer_index_estimate, 7u);
+    pop_batch(stale, 4);
+    ASSERT_EQ(result->count, 0u);
+
+    ASSERT_TRUE(queue.push(messages[0]));
+    launch(result->handle);
+    KIWI_HIP_CHECK(hipDeviceSynchronize());
+    ASSERT_TRUE(result->popped);
+    EXPECT_EQ(std::memcmp(result->payload, messages[0], sizeof(messages[0])), 0);
+}
+
+TEST(MpmcH2dConcurrentTest, ConcurrentBatchesOwnDistinctSlots) {
+    // The thirteenth push publishes a prefix covering four batches of three.
+    MPMCH2DQueue queue(16);
+    uint64_t messages[13][7];
+    for (unsigned i = 0; i < 13; ++i) {
+        for (unsigned w = 0; w < 7; ++w) messages[i][w] = 7 * i + w;
+        ASSERT_TRUE(queue.push(messages[i]));
+    }
+    TryPopResult results[4];
+    TryPopResult* device_results;
+    KIWI_HIP_CHECK(hipMalloc(&device_results, sizeof(results)));
+    try_batch<<<4, wavefront_size()>>>(queue.device_handle(), 3, device_results, false);
+    KIWI_HIP_CHECK(hipGetLastError());
+    KIWI_HIP_CHECK(hipMemcpy(results, device_results, sizeof(results), hipMemcpyDeviceToHost));
+    KIWI_HIP_CHECK(hipFree(device_results));
+
+    bool seen[4] = {};
+    for (const auto& result : results) {
+        ASSERT_EQ(result.count, 3u);
+        const uint64_t start = result.handle.consumer_index_estimate - result.count;
+        ASSERT_LT(start, 12u);
+        ASSERT_EQ(start % 3, 0u);
+        ASSERT_FALSE(seen[start / 3]);
+        seen[start / 3] = true;
+        EXPECT_EQ(std::memcmp(result.batch, messages + start, 3 * sizeof(messages[0])), 0);
+    }
+}
 
 TEST_F(MpmcH2dTryPopTest, OneSlotRejectsOverwriteAndCanBeReused) {
     MPMCH2DQueue queue(1);
@@ -711,10 +824,12 @@ TEST_F(MpmcH2dTryPopTest, ProducerProgressStopsAtUnpublishedSlot) {
     ASSERT_TRUE(queue.push(payload));
     auto handle = queue.device_handle();
     ASSERT_EQ(__atomic_load_n(handle.producer_progress, __ATOMIC_ACQUIRE), 1u);
-    launch(handle);
+    // A batch must stop at slot 1 even though later slots are ready.
+    try_batch<<<1, wavefront_size()>>>(handle, 4, result, false);
+    KIWI_HIP_CHECK(hipGetLastError());
     KIWI_HIP_CHECK(hipDeviceSynchronize());
-    ASSERT_TRUE(result->popped);
-    ASSERT_EQ(result->payload[0], 0u);
+    ASSERT_EQ(result->count, 1u);
+    ASSERT_EQ(result->batch[0][0], 0u);
     auto publish_delayed = [&] { __atomic_store_n(sequence, ready, __ATOMIC_RELEASE); };
     ASSERT_TRUE(returns_empty(handle, publish_delayed));
     publish_delayed();
