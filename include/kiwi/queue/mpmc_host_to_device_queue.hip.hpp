@@ -16,6 +16,7 @@
 #include "queue.hip.hpp"
 #include "slot.hip.hpp"
 #include "error.hpp"
+#include "detail/address_space.hpp"
 
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -60,6 +61,8 @@ public:
         size_t log2_capacity;                  ///< log2(capacity); capacity and mask derived from this
         size_t consumer_notify_interval;       ///< pops between consumer_progress notifications
         size_t pops_since_notify;              ///< counter, lives in SGPR
+        uint64_t lookahead_word = 0;           ///< this lane's word from four published wave-slots
+        uint64_t lookahead_tag = 0;            ///< group position plus lane ID, checked across the wave
 
         /**
          * @brief Pop one wave-slot from the queue (GPU-side, full wavefront)
@@ -77,20 +80,46 @@ public:
 
             uint64_t pos = consumer_index_estimate;
             uint64_t published = producer_progress_cached;
+#if defined(__GFX11__) || defined(__GFX12__)
+            // Lane 0 owns the claim. Broadcast whether the claimed position
+            // was consecutive so other lanes need no copy of the old cursor.
+            enum { empty, contended, consecutive };
+            int claimed = empty;
+            if (lid == 0) {
+                const uint64_t expected = pos;
+                if (try_claim(pos, published, cap)) {
+                    claimed = pos == expected ? consecutive : contended;
+                }
+            }
+#else
             int claimed = lid == 0 && try_claim(pos, published, cap);
+#endif
             pos = __shfl(pos, 0);
             producer_progress_cached = __shfl(published, 0);
             consumer_index_estimate = pos;
-            if (!__shfl(claimed, 0)) return false;
+#if defined(__GFX11__) || defined(__GFX12__)
+            claimed = __builtin_amdgcn_readfirstlane(claimed);
+#else
+            claimed = __shfl(claimed, 0);
+#endif
+            if (!claimed) return false;
 
             consumer_index_estimate = pos + 1;
             const size_t slot_base = (pos & (cap - 1)) << 3;
             // Share lane 0's acquire with every lane that reads the payload.
             sync_payload_lanes();
+            unsigned first_lane = 0;
+#if defined(__GFX11__) || defined(__GFX12__)
+            // If a peer advanced the cursor, read only the slot we claimed.
             uint64_t my_val = 0;
-            if (lid < 7) {
+            if (claimed == consecutive) {
+                my_val = load_payload_word(pos, cap, slot_base, lid, first_lane);
+            } else if (lid < 7) {
                 my_val = slots[slot_base + lid];
             }
+#else
+            const uint64_t my_val = lid < 7 ? slots[slot_base + lid] : 0;
+#endif
             // All seven words are now in registers. Lane 7 can recycle the
             // slot as soon as the other lanes have completed their reads.
             sync_payload_lanes();
@@ -99,10 +128,10 @@ public:
                                    __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
 
-            // Gather payload from lanes 0-6 via __shfl
+            // Gather the seven words of the claimed slot.
             uint8_t* dst = static_cast<uint8_t*>(buf);
             for (int lane = 0; lane < 7; ++lane) {
-                uint64_t val = __shfl(my_val, lane);
+                uint64_t val = __shfl(my_val, first_lane + lane);
                 __builtin_memcpy(dst + lane * 8, &val, 8);
             }
 
@@ -137,23 +166,66 @@ public:
         }
 
     private:
+#if defined(__GFX11__) || defined(__GFX12__)
+        __device__ uint64_t load_payload_word(uint64_t pos, size_t cap, size_t slot_base,
+                                              unsigned lid, unsigned& first_lane) {
+            // Each group of eight lanes reads one complete slot. Requiring
+            // distinct tags also rejects a handle copied from a single lane.
+            const unsigned index = pos & 3u;
+            const uint64_t tag = pos - index + lid;
+            if (index != 0 && __all(lookahead_tag == tag)) {
+                first_lane = index * 8;
+                return lookahead_word;
+            }
+
+            const auto ring = (detail::global_ptr<volatile uint64_t>)slots;
+            if (index == 0 && cap >= 4 && static_cast<int64_t>(producer_progress_cached - pos) >= 4) {
+                // A peer may claim and recycle a later slot during this read.
+                // Match the producer's atomic word stores and use a saved word
+                // only after winning the CAS for that exact position.
+                lookahead_word = 0;
+                if (lid < 32 && (lid & 7) < 7) {
+                    lookahead_word = __hip_atomic_load(ring + slot_base + lid, __ATOMIC_RELAXED,
+                                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+                lookahead_tag = tag;
+                return lookahead_word;
+            }
+            return lid < 7 ? ring[slot_base + lid] : 0;
+        }
+#endif
+
+        __device__ bool is_published(uint64_t pos, uint64_t& published, size_t cap) const {
+            const size_t sequence_lane = ((pos & (cap - 1)) << 3) + 7;
+            const uint64_t ready = free_sequence(pos, cap) + 1;
+#if defined(__GFX11__) || defined(__GFX12__)
+            // Issue both PCIe reads before waiting. An acquire fence after
+            // observing either release publishes the payload to this consumer.
+            const auto ring = (detail::global_ptr<volatile uint64_t>)slots;
+            const auto prefix = (detail::global_ptr<volatile uint64_t>)producer_progress;
+            const uint64_t seq = __hip_atomic_load(ring + sequence_lane, __ATOMIC_RELAXED,
+                                                   __HIP_MEMORY_SCOPE_SYSTEM);
+            published = __hip_atomic_load(prefix, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (seq != ready && static_cast<int64_t>(pos - published) >= 0) return false;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#else
+            if (__hip_atomic_load(&slots[sequence_lane], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)
+                != ready) return false;
+            published = __hip_atomic_load(producer_progress, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#endif
+            return true;
+        }
+
         // Lane 0 checks publication before advancing the shared cursor. A
         // lost CAS supplies a fresh position, which must be checked again.
         __device__ bool try_claim(uint64_t& pos, uint64_t& published, size_t cap) const {
             for (;;) {
-                if (static_cast<int64_t>(pos - published) >= 0) {
-                    const size_t sequence_lane = ((pos & (cap - 1)) << 3) + 7;
-                    const uint64_t seq = __hip_atomic_load(&slots[sequence_lane], __ATOMIC_ACQUIRE,
-                                                           __HIP_MEMORY_SCOPE_SYSTEM);
-                    if (seq != free_sequence(pos, cap) + 1) {
-                        const uint64_t head = __hip_atomic_load(consumer_index, __ATOMIC_RELAXED,
-                                                                __HIP_MEMORY_SCOPE_AGENT);
-                        if (head == pos) return false;
-                        pos = head;
-                        continue;
-                    }
-                    published = __hip_atomic_load(producer_progress, __ATOMIC_ACQUIRE,
-                                                  __HIP_MEMORY_SCOPE_SYSTEM);
+                if (static_cast<int64_t>(pos - published) >= 0 && !is_published(pos, published, cap)) {
+                    const uint64_t head = __hip_atomic_load(consumer_index, __ATOMIC_RELAXED,
+                                                            __HIP_MEMORY_SCOPE_AGENT);
+                    if (head == pos) return false;
+                    pos = head;
+                    continue;
                 }
                 if (__hip_atomic_compare_exchange_strong(consumer_index, &pos, pos + 1,
                         __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {

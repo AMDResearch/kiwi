@@ -603,6 +603,7 @@ TEST(MpmcH2dConcurrentTest, QueueEmpty) {
 
 struct TryPopResult {
     uint64_t payload[7];
+    uint64_t competing_payload[7];
     bool popped;
     MPMCH2DQueue::DeviceHandle handle;
 };
@@ -649,6 +650,51 @@ protected:
         return status == hipSuccess && !result->popped;
     }
 };
+
+// Interleave two handles so the first skips a position after its initial read.
+__global__ void pop_with_competing_handle(MPMCH2DQueue::DeviceHandle first, TryPopResult* result) {
+    uint64_t payload[7];
+    uint64_t competing_payload[7];
+    const bool initial_pop = first.pop(payload);
+    auto second = first;
+    const bool popped = initial_pop && second.pop(competing_payload) && first.pop(payload);
+    first.flush_consumer_index();
+    second.flush_consumer_index();
+    if (__lane_id() == 0) {
+        if (popped) {
+            __builtin_memcpy(result->competing_payload, competing_payload, sizeof(competing_payload));
+            __builtin_memcpy(result->payload, payload, sizeof(payload));
+        }
+        result->popped = popped;
+        result->handle = first;
+    }
+}
+
+TEST_F(MpmcH2dTryPopTest, ReadAheadSurvivesContentionAndSingleLaneSnapshots) {
+    MPMCH2DQueue queue(4);
+    for (uint64_t lap = 0; lap < 8; ++lap) {
+        uint64_t messages[4][7];
+        for (unsigned pos = 0; pos < 4; ++pos) {
+            for (unsigned word = 0; word < 7; ++word) {
+                messages[pos][word] = (lap << 40) | (uint64_t{pos} << 16) | (word + 1);
+            }
+            ASSERT_TRUE(queue.push(messages[pos]));
+        }
+        pop_with_competing_handle<<<1, wavefront_size()>>>(queue.device_handle(), result);
+        KIWI_HIP_CHECK(hipGetLastError());
+        KIWI_HIP_CHECK(hipDeviceSynchronize());
+        ASSERT_TRUE(result->popped);
+        ASSERT_EQ(std::memcmp(result->competing_payload, messages[1], sizeof(result->competing_payload)), 0);
+        ASSERT_EQ(std::memcmp(result->payload, messages[2], sizeof(result->payload)), 0);
+
+        // Only lane 0's handle crossed the kernel boundary. All seven payload
+        // words must still come from the fourth message.
+        launch(result->handle);
+        KIWI_HIP_CHECK(hipDeviceSynchronize());
+        ASSERT_TRUE(result->popped);
+        ASSERT_EQ(std::memcmp(result->payload, messages[3], sizeof(result->payload)), 0);
+    }
+}
 
 TEST_F(MpmcH2dTryPopTest, OneSlotRejectsOverwriteAndCanBeReused) {
     MPMCH2DQueue queue(1);
