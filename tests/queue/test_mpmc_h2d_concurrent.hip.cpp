@@ -21,6 +21,8 @@
 #include <kiwi/queue/queue.hpp>
 #include <kiwi/queue/error.hpp>
 #include <gtest/gtest.h>
+#include <cstddef>
+#include <type_traits>
 #include <hip/hip_runtime.h>
 #include <vector>
 #include <thread>
@@ -31,6 +33,13 @@
 #include <atomic>
 
 using namespace kiwi::queue;
+
+// The same handle crosses the host library and kernel argument boundary.
+using MpmcHandle = MPMCH2DQueue::DeviceHandle;
+static_assert(std::is_trivially_copyable_v<MpmcHandle>);
+static_assert(std::is_standard_layout_v<MpmcHandle>);
+static_assert(sizeof(MpmcHandle) == 72);
+static_assert(offsetof(MpmcHandle, pops_since_notify) == 64);
 
 // ---------------------------------------------------------------------------
 // Consumer kernels (GPU pops)
@@ -603,7 +612,8 @@ TEST(MpmcH2dConcurrentTest, QueueEmpty) {
 
 struct TryPopResult {
     uint64_t payload[7];
-    uint64_t competing_payload[7];
+    uint64_t batch[MPMCH2DQueue::Batch::capacity][7];
+    unsigned count;
     bool popped;
     MPMCH2DQueue::DeviceHandle handle;
 };
@@ -651,48 +661,82 @@ protected:
     }
 };
 
-// Interleave two handles so the first skips a position after its initial read.
-__global__ void pop_with_competing_handle(MPMCH2DQueue::DeviceHandle first, TryPopResult* result) {
-    uint64_t payload[7];
-    uint64_t competing_payload[7];
-    const bool initial_pop = first.pop(payload);
-    auto second = first;
-    const bool popped = initial_pop && second.pop(competing_payload) && first.pop(payload);
-    first.flush_consumer_index();
-    second.flush_consumer_index();
+__global__ void try_batch(MpmcHandle handle, unsigned limit, TryPopResult* result) {
+    result += blockIdx.x;
+    const auto batch = handle.pop_batch(limit);
+    for (unsigned i = 0; i < batch.count; ++i) {
+        uint64_t payload[7];
+        batch.copy(i, payload);
+        if (__lane_id() == 0) __builtin_memcpy(result->batch[i], payload, sizeof(payload));
+    }
+    handle.flush_consumer_index();
     if (__lane_id() == 0) {
-        if (popped) {
-            __builtin_memcpy(result->competing_payload, competing_payload, sizeof(competing_payload));
-            __builtin_memcpy(result->payload, payload, sizeof(payload));
-        }
-        result->popped = popped;
-        result->handle = first;
+        result->count = batch.count;
+        result->handle = handle;
     }
 }
 
-TEST_F(MpmcH2dTryPopTest, ReadAheadSurvivesContentionAndSingleLaneSnapshots) {
+TEST_F(MpmcH2dTryPopTest, BatchesRespectLimitsAndWrapWithStaleHandles) {
     MPMCH2DQueue queue(4);
-    for (uint64_t lap = 0; lap < 8; ++lap) {
-        uint64_t messages[4][7];
-        for (unsigned pos = 0; pos < 4; ++pos) {
-            for (unsigned word = 0; word < 7; ++word) {
-                messages[pos][word] = (lap << 40) | (uint64_t{pos} << 16) | (word + 1);
-            }
-            ASSERT_TRUE(queue.push(messages[pos]));
-        }
-        pop_with_competing_handle<<<1, wavefront_size()>>>(queue.device_handle(), result);
+    uint64_t messages[7][7];
+    for (unsigned i = 0; i < 7; ++i) {
+        for (unsigned w = 0; w < 7; ++w) messages[i][w] = (uint64_t{i + 1} << 40) | w;
+    }
+    for (unsigned i = 0; i < 4; ++i) ASSERT_TRUE(queue.push(messages[i]));
+    const auto stale = queue.device_handle();
+    auto pop_batch = [&](MpmcHandle handle, unsigned limit) {
+        try_batch<<<1, wavefront_size()>>>(handle, limit, result);
         KIWI_HIP_CHECK(hipGetLastError());
         KIWI_HIP_CHECK(hipDeviceSynchronize());
-        ASSERT_TRUE(result->popped);
-        ASSERT_EQ(std::memcmp(result->competing_payload, messages[1], sizeof(result->competing_payload)), 0);
-        ASSERT_EQ(std::memcmp(result->payload, messages[2], sizeof(result->payload)), 0);
+    };
+    pop_batch(stale, 0);
+    ASSERT_EQ(result->count, 0u);
+    pop_batch(stale, 3);
+    ASSERT_EQ(result->count, 3u);
+    ASSERT_EQ(std::memcmp(result->batch, messages, 3 * sizeof(messages[0])), 0);
+    for (unsigned i = 4; i < 7; ++i) ASSERT_TRUE(queue.push(messages[i]));
 
-        // Only lane 0's handle crossed the kernel boundary. All seven payload
-        // words must still come from the fourth message.
-        launch(result->handle);
-        KIWI_HIP_CHECK(hipDeviceSynchronize());
-        ASSERT_TRUE(result->popped);
-        ASSERT_EQ(std::memcmp(result->payload, messages[3], sizeof(result->payload)), 0);
+    // The original cursor loses its CAS. Recompute the claim at position 3,
+    // where four published messages straddle the physical ring boundary.
+    pop_batch(stale, 8);
+    ASSERT_EQ(result->count, 4u);
+    ASSERT_EQ(std::memcmp(result->batch, messages + 3, 4 * sizeof(messages[0])), 0);
+    ASSERT_EQ(result->handle.consumer_index_estimate, 7u);
+    pop_batch(stale, 4);
+    ASSERT_EQ(result->count, 0u);
+
+    ASSERT_TRUE(queue.push(messages[0]));
+    launch(result->handle);
+    KIWI_HIP_CHECK(hipDeviceSynchronize());
+    ASSERT_TRUE(result->popped);
+    EXPECT_EQ(std::memcmp(result->payload, messages[0], sizeof(messages[0])), 0);
+}
+
+TEST(MpmcH2dConcurrentTest, ConcurrentBatchesOwnDistinctSlots) {
+    // The thirteenth push publishes a prefix covering four batches of three.
+    MPMCH2DQueue queue(16);
+    uint64_t messages[13][7];
+    for (unsigned i = 0; i < 13; ++i) {
+        for (unsigned w = 0; w < 7; ++w) messages[i][w] = 7 * i + w;
+        ASSERT_TRUE(queue.push(messages[i]));
+    }
+    TryPopResult results[4];
+    TryPopResult* device_results;
+    KIWI_HIP_CHECK(hipMalloc(&device_results, sizeof(results)));
+    try_batch<<<4, wavefront_size()>>>(queue.device_handle(), 3, device_results);
+    KIWI_HIP_CHECK(hipGetLastError());
+    KIWI_HIP_CHECK(hipMemcpy(results, device_results, sizeof(results), hipMemcpyDeviceToHost));
+    KIWI_HIP_CHECK(hipFree(device_results));
+
+    bool seen[4] = {};
+    for (const auto& result : results) {
+        ASSERT_EQ(result.count, 3u);
+        const uint64_t start = result.handle.consumer_index_estimate - result.count;
+        ASSERT_LT(start, 12u);
+        ASSERT_EQ(start % 3, 0u);
+        ASSERT_FALSE(seen[start / 3]);
+        seen[start / 3] = true;
+        EXPECT_EQ(std::memcmp(result.batch, messages + start, 3 * sizeof(messages[0])), 0);
     }
 }
 

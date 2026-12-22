@@ -31,6 +31,7 @@ struct ExperimentParams {
     int num_messages = 1000000;
     int num_cpu_threads = 1;
     int num_gpu_blocks = 1;
+    bool batch = false;
     bool pin_cpu = false;
     bool verbose = false;
 };
@@ -44,6 +45,7 @@ static void pin_thread_to_core(int core_id) {
 
 // GPU consumer kernel: each block pops msgs_per_block messages.
 // Launch one full wavefront per block.
+template<bool Batched>
 __global__ void mpmc_h2d_consumer_kernel(MPMCH2DQueue::DeviceHandle queue,
                                           int msgs_per_block,
                                           int* block_pop_counts) {
@@ -53,12 +55,18 @@ __global__ void mpmc_h2d_consumer_kernel(MPMCH2DQueue::DeviceHandle queue,
     }
 
     uint8_t buf[56] = {};
-    for (int i = 0; i < msgs_per_block; ++i) {
-        while (!queue.pop(buf)) {
-            // Queue empty, retry
+    int remaining = msgs_per_block;
+    while (remaining > 0) {
+        unsigned count;
+        if constexpr (Batched) {
+            count = queue.pop_batch(remaining).count;
+        } else {
+            count = queue.pop(buf);
         }
+        if (count == 0) continue;
+        remaining -= count;
         if (__lane_id() == 0) {
-            block_pop_counts[block_id]++;
+            block_pop_counts[block_id] += count;
         }
     }
     queue.flush_consumer_index();
@@ -113,8 +121,13 @@ void benchmark_throughput(const ExperimentParams& params) {
     // Launch GPU consumer FIRST (it polls for data)
     auto t_start = std::chrono::high_resolution_clock::now();
 
-    mpmc_h2d_consumer_kernel<<<params.num_gpu_blocks, wavefront_size()>>>(
-        queue->device_handle(), msgs_per_block, block_pop_counts_dev);
+    if (params.batch) {
+        mpmc_h2d_consumer_kernel<true><<<params.num_gpu_blocks, wavefront_size()>>>(
+            queue->device_handle(), msgs_per_block, block_pop_counts_dev);
+    } else {
+        mpmc_h2d_consumer_kernel<false><<<params.num_gpu_blocks, wavefront_size()>>>(
+            queue->device_handle(), msgs_per_block, block_pop_counts_dev);
+    }
 
     // Launch CPU producer threads
     std::vector<std::atomic<int>> per_thread(params.num_cpu_threads);
@@ -186,6 +199,7 @@ int main(int argc, char** argv) {
         ->default_val(1)->check(CLI::PositiveNumber);
     app.add_option("-g,--gpu-blocks", params.num_gpu_blocks, "GPU consumer blocks (wavefronts)")
         ->default_val(1)->check(CLI::PositiveNumber);
+    app.add_flag("--batch", params.batch, "Claim up to four published messages per pop");
     app.add_flag("-p,--pin-cpu", params.pin_cpu, "Pin producer threads to cores");
     app.add_flag("-v,--verbose", params.verbose, "Per-thread/block breakdown");
 
@@ -199,6 +213,8 @@ int main(int argc, char** argv) {
     std::cout << "CPU producers:     " << params.num_cpu_threads << " threads\n";
     std::cout << "GPU consumers:     " << params.num_gpu_blocks << " wavefronts\n";
     std::cout << "CPU pinning:       " << (params.pin_cpu ? "on" : "off") << "\n";
+
+    if (params.batch) std::cout << "Batch limit:       " << MPMCH2DQueue::Batch::capacity << "\n";
 
     benchmark_throughput(params);
 

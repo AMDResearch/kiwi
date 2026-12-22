@@ -173,8 +173,7 @@ bool Queue<Direction::HostToDevice, Concurrency::MPMC>::push(const void* data) {
                 // Successfully claimed position pos.
                 // Write payload lanes 0-6.
                 for (int lane = 0; lane < 7; ++lane) {
-                    __atomic_store_n(&slots_[slot_base + lane], pack_wave_lane(data, lane, 0),
-                                     __ATOMIC_RELAXED);
+                    slots_[slot_base + lane] = pack_wave_lane(data, lane, 0);
                 }
 
                 // Publish the payload to a consumer checking this position.

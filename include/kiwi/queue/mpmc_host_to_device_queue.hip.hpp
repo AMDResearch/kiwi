@@ -45,6 +45,27 @@ class Queue<Direction::HostToDevice, Concurrency::MPMC> {
 
 public:
     /**
+     * @brief A batch distributed over the registers of a full consumer wave.
+     *
+     * Each group of eight lanes holds one message. Keep the batch local to
+     * the wave that popped it. All lanes must call copy() with the same index.
+     */
+    struct Batch {
+        static constexpr unsigned capacity = 4;
+        uint64_t word;
+        unsigned count;
+
+        /// Copy the message at index < count into a 56-byte buffer in each lane.
+        __device__ void copy(unsigned index, void* buf) const {
+            auto* dst = static_cast<uint8_t*>(buf);
+            for (unsigned lane = 0; lane < 7; ++lane) {
+                const uint64_t val = __shfl(word, index * 8 + lane);
+                __builtin_memcpy(dst + lane * 8, &val, 8);
+            }
+        }
+    };
+
+    /**
      * @brief Lightweight device-side handle for kernel arguments
      *
      * Passed BY VALUE to kernels so scalar fields land in SGPRs.
@@ -61,8 +82,6 @@ public:
         size_t log2_capacity;                  ///< log2(capacity); capacity and mask derived from this
         size_t consumer_notify_interval;       ///< pops between consumer_progress notifications
         size_t pops_since_notify;              ///< counter, lives in SGPR
-        uint64_t lookahead_word = 0;           ///< this lane's word from four published wave-slots
-        uint64_t lookahead_tag = 0;            ///< group position plus lane ID, checked across the wave
 
         /**
          * @brief Pop one wave-slot from the queue (GPU-side, full wavefront)
@@ -75,77 +94,60 @@ public:
          * @return true if a message was popped, false if the next FIFO position is unpublished
          */
         __device__ bool pop(void* buf) {
-            int lid = __lane_id();
-            const size_t cap = 1ULL << log2_capacity;
+            const Batch batch = pop_batch(1);
+            if (batch.count == 0) return false;
+            batch.copy(0, buf);
+            return true;
+        }
 
+        /**
+         * @brief Claim up to four consecutive slots with a single wave-wide pop.
+         *
+         * All lanes must pass the same limit. Only the returned count is
+         * consumed. A zero limit or an unpublished head yields an empty batch.
+         */
+        __device__ Batch pop_batch(unsigned limit = Batch::capacity) {
+            if (limit == 0) return {};
+            const unsigned lid = __lane_id();
+            const size_t cap = 1ULL << log2_capacity;
             uint64_t pos = consumer_index_estimate;
             uint64_t published = producer_progress_cached;
-#if defined(__GFX11__) || defined(__GFX12__)
-            // Lane 0 owns the claim. Broadcast whether the claimed position
-            // was consecutive so other lanes need no copy of the old cursor.
-            enum { empty, contended, consecutive };
-            int claimed = empty;
-            if (lid == 0) {
-                const uint64_t expected = pos;
-                if (try_claim(pos, published, cap)) {
-                    claimed = pos == expected ? consecutive : contended;
-                }
-            }
-#else
-            int claimed = lid == 0 && try_claim(pos, published, cap);
-#endif
+            unsigned count = 0;
+            if (lid == 0) count = try_claim(pos, published, cap, limit);
             pos = __shfl(pos, 0);
             producer_progress_cached = __shfl(published, 0);
             consumer_index_estimate = pos;
-#if defined(__GFX11__) || defined(__GFX12__)
-            claimed = __builtin_amdgcn_readfirstlane(claimed);
-#else
-            claimed = __shfl(claimed, 0);
-#endif
-            if (!claimed) return false;
+            count = __builtin_amdgcn_readfirstlane(count);
+            if (count == 0) return {};
 
-            consumer_index_estimate = pos + 1;
-            const size_t slot_base = (pos & (cap - 1)) << 3;
-            // Share lane 0's acquire with every lane that reads the payload.
+            // Each group of eight lanes owns one claimed slot. Mask each
+            // position separately so a batch may cross the end of the ring.
+            const unsigned group = lid / 8;
+            const unsigned word = lid % 8;
+            const uint64_t slot_pos = pos + group;
+            const size_t slot_base = (slot_pos & (cap - 1)) << 3;
             sync_payload_lanes();
-            unsigned first_lane = 0;
-#if defined(__GFX11__) || defined(__GFX12__)
-            // If a peer advanced the cursor, read only the slot we claimed.
             uint64_t my_val = 0;
-            if (claimed == consecutive) {
-                my_val = load_payload_word(pos, cap, slot_base, lid, first_lane);
-            } else if (lid < 7) {
-                my_val = slots[slot_base + lid];
+            if (group < count && word < 7) {
+                my_val = slots[slot_base + word];
             }
-#else
-            const uint64_t my_val = lid < 7 ? slots[slot_base + lid] : 0;
-#endif
-            // All seven words are now in registers. Lane 7 can recycle the
-            // slot as soon as the other lanes have completed their reads.
             sync_payload_lanes();
-            if (lid == 7) {
-                __hip_atomic_store(&slots[slot_base + 7], free_sequence(pos + cap, cap),
+            if (group < count && word == 7) {
+                __hip_atomic_store(&slots[slot_base + 7], free_sequence(slot_pos + cap, cap),
                                    __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
 
-            // Gather the seven words of the claimed slot.
-            uint8_t* dst = static_cast<uint8_t*>(buf);
-            for (int lane = 0; lane < 7; ++lane) {
-                uint64_t val = __shfl(my_val, first_lane + lane);
-                __builtin_memcpy(dst + lane * 8, &val, 8);
-            }
-
-            // Batched consumer_progress notification
-            pops_since_notify++;
-            if (pops_since_notify >= consumer_notify_interval) {
+            consumer_index_estimate = pos + count;
+            if (count >= consumer_notify_interval - pops_since_notify) {
                 if (lid == 0) {
                     __hip_atomic_store(consumer_progress_host, consumer_index_estimate,
                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 }
                 pops_since_notify = 0;
+            } else {
+                pops_since_notify += count;
             }
-
-            return true;
+            return {my_val, count};
         }
 
         /**
@@ -166,35 +168,6 @@ public:
         }
 
     private:
-#if defined(__GFX11__) || defined(__GFX12__)
-        __device__ uint64_t load_payload_word(uint64_t pos, size_t cap, size_t slot_base,
-                                              unsigned lid, unsigned& first_lane) {
-            // Each group of eight lanes reads one complete slot. Requiring
-            // distinct tags also rejects a handle copied from a single lane.
-            const unsigned index = pos & 3u;
-            const uint64_t tag = pos - index + lid;
-            if (index != 0 && __all(lookahead_tag == tag)) {
-                first_lane = index * 8;
-                return lookahead_word;
-            }
-
-            const auto ring = (detail::global_ptr<volatile uint64_t>)slots;
-            if (index == 0 && cap >= 4 && static_cast<int64_t>(producer_progress_cached - pos) >= 4) {
-                // A peer may claim and recycle a later slot during this read.
-                // Match the producer's atomic word stores and use a saved word
-                // only after winning the CAS for that exact position.
-                lookahead_word = 0;
-                if (lid < 32 && (lid & 7) < 7) {
-                    lookahead_word = __hip_atomic_load(ring + slot_base + lid, __ATOMIC_RELAXED,
-                                                       __HIP_MEMORY_SCOPE_SYSTEM);
-                }
-                lookahead_tag = tag;
-                return lookahead_word;
-            }
-            return lid < 7 ? ring[slot_base + lid] : 0;
-        }
-#endif
-
         __device__ bool is_published(uint64_t pos, uint64_t& published, size_t cap) const {
             const size_t sequence_lane = ((pos & (cap - 1)) << 3) + 7;
             const uint64_t ready = free_sequence(pos, cap) + 1;
@@ -218,18 +191,28 @@ public:
 
         // Lane 0 checks publication before advancing the shared cursor. A
         // lost CAS supplies a fresh position, which must be checked again.
-        __device__ bool try_claim(uint64_t& pos, uint64_t& published, size_t cap) const {
+        __device__ unsigned try_claim(uint64_t& pos, uint64_t& published, size_t cap,
+                                      unsigned limit) const {
+            const unsigned max_count = limit < Batch::capacity ? limit : Batch::capacity;
             for (;;) {
                 if (static_cast<int64_t>(pos - published) >= 0 && !is_published(pos, published, cap)) {
                     const uint64_t head = __hip_atomic_load(consumer_index, __ATOMIC_RELAXED,
                                                             __HIP_MEMORY_SCOPE_AGENT);
-                    if (head == pos) return false;
+                    if (head == pos) return 0;
                     pos = head;
                     continue;
                 }
-                if (__hip_atomic_compare_exchange_strong(consumer_index, &pos, pos + 1,
+
+                // A sequence check alone proves only the first slot. The
+                // acquired prefix can authorize more slots in the same CAS.
+                const int64_t available = static_cast<int64_t>(published - pos);
+                unsigned count = 1;
+                if (available > 1) {
+                    count = available < max_count ? static_cast<unsigned>(available) : max_count;
+                }
+                if (__hip_atomic_compare_exchange_strong(consumer_index, &pos, pos + count,
                         __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {
-                    return true;
+                    return count;
                 }
             }
         }
